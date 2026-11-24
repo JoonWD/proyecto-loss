@@ -1,8 +1,8 @@
 # FPSvideo
 
 Aplicación experimental para explorar el escalado y procesamiento de video. El
-proyecto está en una etapa inicial: todavía no captura pantallas, escala video
-ni genera cuadros intermedios.
+proyecto está en una etapa inicial: permite seleccionar un video local, pero
+todavía no captura pantallas, procesa video ni genera cuadros intermedios.
 
 ## Desarrollo en Windows
 

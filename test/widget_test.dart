@@ -1,6 +1,5 @@
-import 'dart:ui' show Size;
-
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:fpsvideo/main.dart';
 
 void main() {
@@ -11,22 +10,34 @@ void main() {
 
     expect(find.text('Generación de fotogramas'), findsOneWidget);
     expect(find.text('Aún no hay una fuente seleccionada'), findsOneWidget);
+    expect(find.text('Seleccionar video'), findsOneWidget);
     expect(find.text('EN DESARROLLO'), findsOneWidget);
     expect(find.text('0'), findsNothing);
   });
 
-  testWidgets('explains that source selection is not implemented', (
+  testWidgets('shows the selected video without claiming processing started', (
     WidgetTester tester,
   ) async {
-    await tester.pumpWidget(const FPSVideoApp());
-
-    await tester.tap(find.text('Seleccionar fuente'));
-    await tester.pump();
-
-    expect(
-      find.text(
-        'La selección de fuente estará disponible en una próxima etapa.',
+    await tester.pumpWidget(
+      MaterialApp(
+        home: GenerationHomePage(
+          pickVideo: () async => VideoSource(
+            name: 'demo.mp4',
+            uri: Uri.file('C:\\demo.mp4'),
+            sizeBytes: 1572864,
+          ),
+        ),
       ),
+    );
+
+    await tester.tap(find.text('Seleccionar video'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('demo.mp4'), findsOneWidget);
+    expect(find.text('Cambiar video'), findsOneWidget);
+    expect(find.textContaining('1.5 MB'), findsOneWidget);
+    expect(
+      find.textContaining('El motor de generación aún no está conectado.'),
       findsOneWidget,
     );
   });

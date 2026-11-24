@@ -1,3 +1,5 @@
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 const _background = Color(0xFF0D0F14);
@@ -8,8 +10,29 @@ const _primaryText = Color(0xFFF2F3F7);
 const _mutedText = Color(0xFF969EAD);
 const _accent = Color(0xFF9B8AFB);
 
+String _formatFileSize(int bytes) {
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  var size = bytes.toDouble();
+  var unitIndex = 0;
+
+  while (size >= 1024 && unitIndex < units.length - 1) {
+    size /= 1024;
+    unitIndex++;
+  }
+
+  return '${size.toStringAsFixed(unitIndex == 0 ? 0 : 1)} ${units[unitIndex]}';
+}
+
 void main() {
   runApp(const FPSVideoApp());
+}
+
+class VideoSource {
+  const VideoSource({required this.name, required this.uri, this.sizeBytes});
+
+  final String name;
+  final Uri uri;
+  final int? sizeBytes;
 }
 
 class FPSVideoApp extends StatelessWidget {
@@ -38,19 +61,58 @@ class FPSVideoApp extends StatelessWidget {
   }
 }
 
-class GenerationHomePage extends StatelessWidget {
-  const GenerationHomePage({super.key});
+class GenerationHomePage extends StatefulWidget {
+  const GenerationHomePage({super.key, this.pickVideo});
 
-  void _showComingSoon(BuildContext context) {
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(
-        const SnackBar(
-          content: Text(
-            'La selección de fuente estará disponible en una próxima etapa.',
+  final Future<VideoSource?> Function()? pickVideo;
+
+  @override
+  State<GenerationHomePage> createState() => _GenerationHomePageState();
+}
+
+class _GenerationHomePageState extends State<GenerationHomePage> {
+  VideoSource? _selectedFile;
+
+  Future<void> _selectVideo() async {
+    try {
+      final file = await (widget.pickVideo ?? _pickLocalVideo)();
+
+      if (!mounted || file == null) {
+        return;
+      }
+
+      setState(() {
+        _selectedFile = file;
+      });
+    } on PlatformException catch (error) {
+      if (!mounted) {
+        return;
+      }
+
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text(
+              'No se pudo abrir el selector de videos '
+              '(${error.code}): ${error.message ?? 'error del sistema'}',
+            ),
           ),
-        ),
-      );
+        );
+    }
+  }
+
+  Future<VideoSource?> _pickLocalVideo() async {
+    final file = await FilePicker.pickFile(type: FileType.video);
+    if (file == null) {
+      return null;
+    }
+
+    return VideoSource(
+      name: file.name,
+      uri: file.uri,
+      sizeBytes: file.lengthSync(),
+    );
   }
 
   @override
@@ -67,7 +129,8 @@ class GenerationHomePage extends StatelessWidget {
                 Expanded(
                   child: _Dashboard(
                     compact: compact,
-                    onSelectSource: () => _showComingSoon(context),
+                    selectedFile: _selectedFile,
+                    onSelectSource: _selectVideo,
                   ),
                 ),
               ],
@@ -219,9 +282,14 @@ class _NavigationItem extends StatelessWidget {
 }
 
 class _Dashboard extends StatelessWidget {
-  const _Dashboard({required this.compact, required this.onSelectSource});
+  const _Dashboard({
+    required this.compact,
+    required this.selectedFile,
+    required this.onSelectSource,
+  });
 
   final bool compact;
+  final VideoSource? selectedFile;
   final VoidCallback onSelectSource;
 
   @override
@@ -243,7 +311,11 @@ class _Dashboard extends StatelessWidget {
             children: [
               _PageHeader(compact: compact),
               const SizedBox(height: 30),
-              _SourceCard(compact: compact, onSelectSource: onSelectSource),
+              _SourceCard(
+                compact: compact,
+                selectedFile: selectedFile,
+                onSelectSource: onSelectSource,
+              ),
               const SizedBox(height: 16),
               const _MetricsRow(),
               const SizedBox(height: 16),
@@ -329,13 +401,21 @@ class _DevelopmentBadge extends StatelessWidget {
 }
 
 class _SourceCard extends StatelessWidget {
-  const _SourceCard({required this.compact, required this.onSelectSource});
+  const _SourceCard({
+    required this.compact,
+    required this.selectedFile,
+    required this.onSelectSource,
+  });
 
   final bool compact;
+  final VideoSource? selectedFile;
   final VoidCallback onSelectSource;
 
   @override
   Widget build(BuildContext context) {
+    final selectedFile = this.selectedFile;
+    final sizeBytes = selectedFile?.sizeBytes;
+
     return Container(
       width: double.infinity,
       padding: EdgeInsets.all(compact ? 20 : 26),
@@ -390,26 +470,35 @@ class _SourceCard extends StatelessWidget {
                   ),
                 ),
                 const SizedBox(height: 14),
-                const Text(
-                  'Aún no hay una fuente seleccionada',
+                Text(
+                  selectedFile?.name ?? 'Aún no hay una fuente seleccionada',
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
                   textAlign: TextAlign.center,
-                  style: TextStyle(
+                  style: const TextStyle(
                     color: _primaryText,
                     fontSize: 14,
                     fontWeight: FontWeight.w600,
                   ),
                 ),
                 const SizedBox(height: 6),
-                const Text(
-                  'Añadiremos la captura y selección de video en una próxima etapa.',
+                Text(
+                  selectedFile == null
+                      ? 'Selecciona un video local para preparar la prueba de generación.'
+                      : '${sizeBytes == null ? 'Tamaño no disponible' : _formatFileSize(sizeBytes)} · '
+                            'El motor de generación aún no está conectado.',
                   textAlign: TextAlign.center,
-                  style: TextStyle(color: _mutedText, fontSize: 11),
+                  style: const TextStyle(color: _mutedText, fontSize: 11),
                 ),
                 const SizedBox(height: 18),
                 OutlinedButton.icon(
                   onPressed: onSelectSource,
                   icon: const Icon(Icons.add_rounded, size: 18),
-                  label: const Text('Seleccionar fuente'),
+                  label: Text(
+                    selectedFile == null
+                        ? 'Seleccionar video'
+                        : 'Cambiar video',
+                  ),
                   style: OutlinedButton.styleFrom(
                     foregroundColor: _primaryText,
                     side: const BorderSide(color: _border),
