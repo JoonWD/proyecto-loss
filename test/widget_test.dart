@@ -1,8 +1,28 @@
+import 'dart:typed_data';
+
+import 'package:cross_file/cross_file.dart';
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:fpsvideo/main.dart';
 
 void main() {
+  test(
+    'loads file size asynchronously when picker metadata omits it',
+    () async {
+      final file = _FakePlatformFile(
+        name: 'demo.mp4',
+        uri: Uri.file('C:\\demo.mp4'),
+        asynchronousSize: 1572864,
+      );
+
+      final source = await VideoSource.fromPlatformFile(file);
+
+      expect(source.sizeBytes, 1572864);
+      expect(file.asynchronousSizeReads, 1);
+    },
+  );
+
   testWidgets('shows the frame generation prototype', (
     WidgetTester tester,
   ) async {
@@ -55,4 +75,39 @@ void main() {
     expect(tester.takeException(), isNull);
     expect(find.text('FPS DE ENTRADA'), findsOneWidget);
   });
+}
+
+final class _FakePlatformFile extends PlatformFile {
+  _FakePlatformFile({
+    required this.name,
+    required this.uri,
+    required this.asynchronousSize,
+  });
+
+  @override
+  final String name;
+
+  @override
+  final Uri uri;
+
+  final int asynchronousSize;
+  var asynchronousSizeReads = 0;
+
+  @override
+  XFile get xFile => throw UnimplementedError();
+
+  @override
+  int? lengthSync() => null;
+
+  @override
+  Future<int?> length() async {
+    asynchronousSizeReads++;
+    return asynchronousSize;
+  }
+
+  @override
+  Future<Uint8List> readAsBytes() => throw UnimplementedError();
+
+  @override
+  Stream<Uint8List> readAsByteStream() => throw UnimplementedError();
 }

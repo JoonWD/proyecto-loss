@@ -33,6 +33,14 @@ class VideoSource {
   final String name;
   final Uri uri;
   final int? sizeBytes;
+
+  static Future<VideoSource> fromPlatformFile(PlatformFile file) async {
+    return VideoSource(
+      name: file.name,
+      uri: file.uri,
+      sizeBytes: file.lengthSync() ?? await file.length(),
+    );
+  }
 }
 
 class FPSVideoApp extends StatelessWidget {
@@ -108,11 +116,7 @@ class _GenerationHomePageState extends State<GenerationHomePage> {
       return null;
     }
 
-    return VideoSource(
-      name: file.name,
-      uri: file.uri,
-      sizeBytes: file.lengthSync(),
-    );
+    return VideoSource.fromPlatformFile(file);
   }
 
   @override
