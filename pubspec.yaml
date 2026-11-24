@@ -36,6 +36,8 @@ dependencies:
   # Use with the CupertinoIcons class for iOS style icons.
   cupertino_icons: ^1.0.8
   file_picker: ^13.4.1
+  media_metadata: ^2.2.2
+  ffmpeg_kit_flutter_new_min: ^4.0.0
 
 dev_dependencies:
   flutter_test:

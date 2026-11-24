@@ -5,6 +5,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:fpsvideo/main.dart';
+import 'package:fpsvideo/video_metadata.dart';
 
 void main() {
   test(
@@ -46,6 +47,7 @@ void main() {
             uri: Uri.file('C:\\demo.mp4'),
             sizeBytes: 1572864,
           ),
+          readVideoMetadata: (_) async => null,
         ),
       ),
     );
@@ -60,6 +62,60 @@ void main() {
       find.textContaining('El motor de generación aún no está conectado.'),
       findsOneWidget,
     );
+  });
+
+  testWidgets('shows duration, resolution, and source frame rate', (
+    WidgetTester tester,
+  ) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: GenerationHomePage(
+          pickVideo: () async => VideoSource(
+            name: 'demo.mp4',
+            uri: Uri.file('C:\\demo.mp4'),
+            sizeBytes: 1572864,
+          ),
+          readVideoMetadata: (_) async => const VideoDetails(
+            duration: Duration(minutes: 2, seconds: 5),
+            width: 1920,
+            height: 1080,
+            frameRate: 59.94,
+          ),
+        ),
+      ),
+    );
+
+    await tester.tap(find.text('Seleccionar video'));
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('1920 × 1080'), findsOneWidget);
+    expect(find.textContaining('02:05'), findsOneWidget);
+    expect(find.textContaining('59.94 FPS'), findsNWidgets(2));
+  });
+
+  testWidgets('explains when video metadata cannot be read', (
+    WidgetTester tester,
+  ) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: GenerationHomePage(
+          pickVideo: () async => VideoSource(
+            name: 'unsupported.mp4',
+            uri: Uri.file('C:\\unsupported.mp4'),
+          ),
+          readVideoMetadata: (_) async => null,
+        ),
+      ),
+    );
+
+    await tester.tap(find.text('Seleccionar video'));
+    await tester.pumpAndSettle();
+
+    expect(
+      find.text('No se pudieron leer los datos técnicos de este video.'),
+      findsOneWidget,
+    );
+    expect(find.text('FPS no disponible'), findsNothing);
   });
 
   testWidgets('fits a narrow desktop window without layout errors', (

@@ -6,6 +6,12 @@
 
 #include "generated_plugin_registrant.h"
 
+#include <ffmpeg_kit_flutter_new_min/f_fmpeg_kit_flutter_plugin.h>
+#include <media_metadata/media_metadata_plugin_c_api.h>
 
 void RegisterPlugins(flutter::PluginRegistry* registry) {
+  FFmpegKitFlutterPluginRegisterWithRegistrar(
+      registry->GetRegistrarForPlugin("FFmpegKitFlutterPlugin"));
+  MediaMetadataPluginCApiRegisterWithRegistrar(
+      registry->GetRegistrarForPlugin("MediaMetadataPluginCApi"));
 }

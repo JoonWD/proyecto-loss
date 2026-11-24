@@ -2,6 +2,8 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'video_metadata.dart';
+
 const _background = Color(0xFF0D0F14);
 const _sidebar = Color(0xFF10131A);
 const _surface = Color(0xFF151922);
@@ -23,6 +25,26 @@ String _formatFileSize(int bytes) {
   return '${size.toStringAsFixed(unitIndex == 0 ? 0 : 1)} ${units[unitIndex]}';
 }
 
+String _formatFrameRate(double frameRate) {
+  final rounded = frameRate.roundToDouble();
+  return frameRate == rounded
+      ? rounded.toInt().toString()
+      : frameRate.toStringAsFixed(2);
+}
+
+String _formatDuration(Duration? duration) {
+  if (duration == null) {
+    return 'Duración no disponible';
+  }
+
+  final hours = duration.inHours;
+  final minutes = duration.inMinutes.remainder(60).toString().padLeft(2, '0');
+  final seconds = duration.inSeconds.remainder(60).toString().padLeft(2, '0');
+  final time = '$minutes:$seconds';
+
+  return hours > 0 ? '${hours.toString().padLeft(2, '0')}:$time' : time;
+}
+
 void main() {
   runApp(const FPSVideoApp());
 }
@@ -41,6 +63,16 @@ class VideoSource {
       sizeBytes: file.lengthSync() ?? await file.length(),
     );
   }
+}
+
+final _videoMetadataService = VideoMetadataService();
+
+Future<VideoDetails?> _readVideoDetails(VideoSource source) async {
+  if (source.uri.scheme != 'file') {
+    throw UnsupportedError('La fuente seleccionada no es un archivo local.');
+  }
+
+  return _videoMetadataService.read(source.uri.toFilePath());
 }
 
 class FPSVideoApp extends StatelessWidget {
@@ -70,9 +102,14 @@ class FPSVideoApp extends StatelessWidget {
 }
 
 class GenerationHomePage extends StatefulWidget {
-  const GenerationHomePage({super.key, this.pickVideo});
+  const GenerationHomePage({
+    super.key,
+    this.pickVideo,
+    this.readVideoMetadata,
+  });
 
   final Future<VideoSource?> Function()? pickVideo;
+  final Future<VideoDetails?> Function(VideoSource source)? readVideoMetadata;
 
   @override
   State<GenerationHomePage> createState() => _GenerationHomePageState();
@@ -80,18 +117,15 @@ class GenerationHomePage extends StatefulWidget {
 
 class _GenerationHomePageState extends State<GenerationHomePage> {
   VideoSource? _selectedFile;
+  VideoDetails? _videoDetails;
+  String? _metadataError;
+  var _isReadingMetadata = false;
+  var _metadataRequestId = 0;
 
   Future<void> _selectVideo() async {
+    VideoSource? file;
     try {
-      final file = await (widget.pickVideo ?? _pickLocalVideo)();
-
-      if (!mounted || file == null) {
-        return;
-      }
-
-      setState(() {
-        _selectedFile = file;
-      });
+      file = await (widget.pickVideo ?? _pickLocalVideo)();
     } on PlatformException catch (error) {
       if (!mounted) {
         return;
@@ -107,7 +141,76 @@ class _GenerationHomePageState extends State<GenerationHomePage> {
             ),
           ),
         );
+      return;
     }
+
+    if (!mounted || file == null) {
+      return;
+    }
+
+    final requestId = ++_metadataRequestId;
+    setState(() {
+      _selectedFile = file;
+      _videoDetails = null;
+      _metadataError = null;
+      _isReadingMetadata = true;
+    });
+
+    try {
+      final details = await (widget.readVideoMetadata ?? _readVideoDetails)(
+        file,
+      );
+      if (!mounted || requestId != _metadataRequestId) {
+        return;
+      }
+
+      setState(() {
+        _videoDetails = details;
+        if (details == null) {
+          _metadataError =
+              'No se pudieron leer los datos técnicos de este video.';
+        } else {
+          _metadataError = null;
+        }
+      });
+    } on PlatformException catch (error) {
+      _reportMetadataError(
+        requestId,
+        'No se pudieron leer los datos del video (${error.code}).',
+      );
+    } on MissingPluginException {
+      _reportMetadataError(
+        requestId,
+        'El lector de metadatos no está disponible en esta plataforma.',
+      );
+    } on ArgumentError {
+      _reportMetadataError(
+        requestId,
+        'La ruta del video seleccionado no es válida.',
+      );
+    } on UnsupportedError {
+      _reportMetadataError(
+        requestId,
+        'Solo se pueden leer metadatos de archivos de video locales.',
+      );
+    } finally {
+      if (mounted && requestId == _metadataRequestId) {
+        setState(() {
+          _isReadingMetadata = false;
+        });
+      }
+    }
+  }
+
+  void _reportMetadataError(int requestId, String message) {
+    if (!mounted || requestId != _metadataRequestId) {
+      return;
+    }
+
+    setState(() {
+      _videoDetails = null;
+      _metadataError = message;
+    });
   }
 
   Future<VideoSource?> _pickLocalVideo() async {
@@ -134,6 +237,9 @@ class _GenerationHomePageState extends State<GenerationHomePage> {
                   child: _Dashboard(
                     compact: compact,
                     selectedFile: _selectedFile,
+                    videoDetails: _videoDetails,
+                    metadataError: _metadataError,
+                    isReadingMetadata: _isReadingMetadata,
                     onSelectSource: _selectVideo,
                   ),
                 ),
@@ -289,11 +395,17 @@ class _Dashboard extends StatelessWidget {
   const _Dashboard({
     required this.compact,
     required this.selectedFile,
+    required this.videoDetails,
+    required this.metadataError,
+    required this.isReadingMetadata,
     required this.onSelectSource,
   });
 
   final bool compact;
   final VideoSource? selectedFile;
+  final VideoDetails? videoDetails;
+  final String? metadataError;
+  final bool isReadingMetadata;
   final VoidCallback onSelectSource;
 
   @override
@@ -318,10 +430,13 @@ class _Dashboard extends StatelessWidget {
               _SourceCard(
                 compact: compact,
                 selectedFile: selectedFile,
+                videoDetails: videoDetails,
+                metadataError: metadataError,
+                isReadingMetadata: isReadingMetadata,
                 onSelectSource: onSelectSource,
               ),
               const SizedBox(height: 16),
-              const _MetricsRow(),
+              _MetricsRow(frameRate: videoDetails?.frameRate),
               const SizedBox(height: 16),
               const _InfoCard(),
             ],
@@ -408,11 +523,17 @@ class _SourceCard extends StatelessWidget {
   const _SourceCard({
     required this.compact,
     required this.selectedFile,
+    required this.videoDetails,
+    required this.metadataError,
+    required this.isReadingMetadata,
     required this.onSelectSource,
   });
 
   final bool compact;
   final VideoSource? selectedFile;
+  final VideoDetails? videoDetails;
+  final String? metadataError;
+  final bool isReadingMetadata;
   final VoidCallback onSelectSource;
 
   @override
@@ -494,6 +615,64 @@ class _SourceCard extends StatelessWidget {
                   textAlign: TextAlign.center,
                   style: const TextStyle(color: _mutedText, fontSize: 11),
                 ),
+                if (isReadingMetadata) ...[
+                  const SizedBox(height: 14),
+                  const Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      SizedBox(
+                        width: 14,
+                        height: 14,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      ),
+                      SizedBox(width: 9),
+                      Text(
+                        'Leyendo datos del video…',
+                        style: TextStyle(color: _mutedText, fontSize: 11),
+                      ),
+                    ],
+                  ),
+                ] else if (metadataError != null) ...[
+                  const SizedBox(height: 12),
+                  Text(
+                    metadataError!,
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(
+                      color: Color(0xFFFF9A9A),
+                      fontSize: 11,
+                    ),
+                  ),
+                ] else if (videoDetails != null) ...[
+                  const SizedBox(height: 12),
+                  Text(
+                    [
+                      videoDetails!.width != null &&
+                              videoDetails!.height != null
+                          ? '${videoDetails!.width} × ${videoDetails!.height}'
+                          : 'Resolución no disponible',
+                      _formatDuration(videoDetails!.duration),
+                      videoDetails!.frameRate != null
+                          ? '${_formatFrameRate(videoDetails!.frameRate!)} FPS'
+                          : 'FPS no disponible',
+                    ].join(' · '),
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(
+                      color: _mutedText,
+                      fontSize: 11,
+                    ),
+                  ),
+                  if (videoDetails!.warning != null) ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      videoDetails!.warning!,
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(
+                        color: Color(0xFFFFC979),
+                        fontSize: 10,
+                      ),
+                    ),
+                  ],
+                ],
                 const SizedBox(height: 18),
                 OutlinedButton.icon(
                   onPressed: onSelectSource,
@@ -525,7 +704,9 @@ class _SourceCard extends StatelessWidget {
 }
 
 class _MetricsRow extends StatelessWidget {
-  const _MetricsRow();
+  const _MetricsRow({required this.frameRate});
+
+  final double? frameRate;
 
   @override
   Widget build(BuildContext context) {
@@ -539,8 +720,13 @@ class _MetricsRow extends StatelessWidget {
         return Wrap(
           spacing: 12,
           runSpacing: 12,
-          children: const [
-            _MetricCard(label: 'FPS DE ENTRADA', value: '—'),
+          children: [
+            _MetricCard(
+              label: 'FPS DE ENTRADA',
+              value: frameRate == null
+                  ? '—'
+                  : '${_formatFrameRate(frameRate!)} FPS',
+            ),
             _MetricCard(label: 'FPS DE SALIDA', value: '—'),
             _MetricCard(label: 'FOTOGRAMAS CREADOS', value: '—'),
           ].map((card) => SizedBox(width: cardWidth, child: card)).toList(),
