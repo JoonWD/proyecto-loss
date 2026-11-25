@@ -1,0 +1,45 @@
+#ifndef RUNNER_WINDOW_CAPTURE_SESSION_H_
+#define RUNNER_WINDOW_CAPTURE_SESSION_H_
+
+#include <windows.h>
+
+#include <memory>
+
+#include <winrt/Windows.Graphics.Capture.h>
+#include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
+#include <winrt/base.h>
+
+struct WindowCaptureMetrics {
+  bool running;
+  bool window_closed;
+  unsigned long long frames_captured;
+  double frames_per_second;
+  int width;
+  int height;
+};
+
+class WindowCaptureSession {
+ public:
+  explicit WindowCaptureSession(HWND window);
+  ~WindowCaptureSession();
+
+  WindowCaptureSession(const WindowCaptureSession&) = delete;
+  WindowCaptureSession& operator=(const WindowCaptureSession&) = delete;
+
+  void Stop();
+  WindowCaptureMetrics GetMetrics() const;
+
+ private:
+  struct State;
+
+  std::shared_ptr<State> state_;
+  winrt::Windows::Graphics::Capture::GraphicsCaptureItem item_{nullptr};
+  winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool frame_pool_{
+      nullptr};
+  winrt::Windows::Graphics::Capture::GraphicsCaptureSession capture_session_{
+      nullptr};
+  winrt::event_token frame_arrived_token_{};
+  winrt::event_token closed_token_{};
+};
+
+#endif  // RUNNER_WINDOW_CAPTURE_SESSION_H_

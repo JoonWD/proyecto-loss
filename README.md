@@ -2,12 +2,25 @@
 
 Aplicación experimental para explorar el escalado y procesamiento de video. En
 esta etapa permite seleccionar un video local y consultar su duración,
-resolución y FPS cuando el sistema puede leer esos metadatos. Todavía no captura
-pantallas, procesa video ni genera cuadros intermedios.
+resolución y FPS cuando el sistema puede leer esos metadatos. Todavía no procesa
+videos ni genera cuadros intermedios.
 Si el sistema no proporciona todos los datos, FPSvideo usa FFprobe como
 alternativa.
 La lectura completa de algunos archivos MKV sigue pendiente; en la prueba
 actual no se obtuvieron resolución ni FPS.
+
+La fase actual permite seleccionar una ventana de Windows y capturar sus
+fotogramas con Windows Graphics Capture y Direct3D 11. La aplicación muestra la
+resolución y los FPS recibidos; los fotogramas permanecen en la GPU y todavía no
+se presentan en una vista previa ni se procesan para generar cuadros
+intermedios. La captura requiere Windows 10 versión 1903 o posterior y depende
+de que Windows permita capturar el contenido de la ventana.
+
+El monitor asociado, su resolución y frecuencia de refresco se muestran para
+informar las decisiones futuras de salida. La captura elige el adaptador gráfico
+del monitor donde está la ventana al iniciar; la adaptación efectiva de la
+salida todavía está pendiente. Los datos del monitor se consultan al seleccionar
+la ventana; vuelve a seleccionarla si la mueves a otra pantalla.
 
 ## Desarrollo en Windows
 

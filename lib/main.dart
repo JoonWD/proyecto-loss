@@ -1,8 +1,11 @@
+import 'dart:async';
+
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'video_metadata.dart';
+import 'window_sources.dart';
 
 const _background = Color(0xFF0D0F14);
 const _sidebar = Color(0xFF10131A);
@@ -106,10 +109,18 @@ class GenerationHomePage extends StatefulWidget {
     super.key,
     this.pickVideo,
     this.readVideoMetadata,
+    this.listWindowSources,
+    this.startWindowCapture,
+    this.readWindowCaptureStatus,
+    this.stopWindowCapture,
   });
 
   final Future<VideoSource?> Function()? pickVideo;
   final Future<VideoDetails?> Function(VideoSource source)? readVideoMetadata;
+  final Future<List<WindowSource>> Function()? listWindowSources;
+  final Future<WindowCaptureMetrics> Function(int windowId)? startWindowCapture;
+  final Future<WindowCaptureMetrics> Function()? readWindowCaptureStatus;
+  final Future<void> Function()? stopWindowCapture;
 
   @override
   State<GenerationHomePage> createState() => _GenerationHomePageState();
@@ -121,6 +132,36 @@ class _GenerationHomePageState extends State<GenerationHomePage> {
   String? _metadataError;
   var _isReadingMetadata = false;
   var _metadataRequestId = 0;
+  WindowSource? _selectedWindow;
+  String? _windowSourceError;
+  var _isLoadingWindowSources = false;
+  WindowCaptureMetrics? _captureMetrics;
+  String? _captureError;
+  var _isStartingCapture = false;
+  var _isRefreshingCaptureStatus = false;
+  var _captureSessionGeneration = 0;
+  Timer? _captureStatusTimer;
+  final _windowSourceService = WindowSourceService();
+
+  @override
+  void dispose() {
+    _captureSessionGeneration++;
+    _captureStatusTimer?.cancel();
+    if (_captureMetrics?.running == true) {
+      unawaited(_stopCaptureOnDispose());
+    }
+    super.dispose();
+  }
+
+  Future<void> _stopCaptureOnDispose() async {
+    try {
+      await (widget.stopWindowCapture ?? _windowSourceService.stopCapture)();
+    } on PlatformException catch (error) {
+      debugPrint('No se pudo detener la captura al cerrar: ${error.message}');
+    } on MissingPluginException catch (error) {
+      debugPrint('El servicio de captura no está disponible al cerrar: $error');
+    }
+  }
 
   Future<void> _selectVideo() async {
     VideoSource? file;
@@ -222,6 +263,256 @@ class _GenerationHomePageState extends State<GenerationHomePage> {
     return VideoSource.fromPlatformFile(file);
   }
 
+  Future<void> _selectWindow() async {
+    setState(() {
+      _isLoadingWindowSources = true;
+      _windowSourceError = null;
+    });
+
+    try {
+      final sources = await (widget.listWindowSources ?? _listWindowSources)();
+      if (!mounted) {
+        return;
+      }
+
+      if (sources.isEmpty) {
+        setState(() {
+          _windowSourceError =
+              'No se encontraron ventanas abiertas que se puedan seleccionar.';
+        });
+        return;
+      }
+
+      final selected = await showDialog<WindowSource>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('Selecciona una ventana'),
+          content: SizedBox(
+            width: 520,
+            height: 420,
+            child: ListView.separated(
+              itemCount: sources.length,
+              separatorBuilder: (_, _) => const Divider(height: 1),
+              itemBuilder: (context, index) {
+                final source = sources[index];
+                final details = [
+                  source.displayName,
+                  source.displayResolution,
+                  source.displayRefreshRate,
+                ].join(' · ');
+
+                return ListTile(
+                  title: Text(
+                    source.title,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  subtitle: Text(details),
+                  onTap: () => Navigator.of(dialogContext).pop(source),
+                );
+              },
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(),
+              child: const Text('Cancelar'),
+            ),
+          ],
+        ),
+      );
+
+      if (mounted && selected != null) {
+        setState(() {
+          _selectedWindow = selected;
+          _windowSourceError = null;
+          _captureMetrics = null;
+          _captureError = null;
+        });
+      }
+    } on PlatformException catch (error) {
+      if (mounted) {
+        setState(() {
+          _windowSourceError =
+              'No se pudieron consultar las ventanas de Windows '
+              '(${error.code}).';
+        });
+      }
+    } on MissingPluginException {
+      if (mounted) {
+        setState(() {
+          _windowSourceError =
+              'La selección de ventanas solo está disponible en Windows.';
+        });
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isLoadingWindowSources = false;
+        });
+      }
+    }
+  }
+
+  Future<List<WindowSource>> _listWindowSources() {
+    return _windowSourceService.listWindows();
+  }
+
+  Future<void> _toggleWindowCapture() async {
+    if (_captureMetrics?.running == true) {
+      await _stopWindowCapture();
+      return;
+    }
+
+    final selectedWindow = _selectedWindow;
+    if (selectedWindow == null) {
+      return;
+    }
+
+    final generation = ++_captureSessionGeneration;
+    setState(() {
+      _isStartingCapture = true;
+      _captureError = null;
+      _captureMetrics = null;
+    });
+
+    try {
+      final metrics =
+          await (widget.startWindowCapture ??
+              _windowSourceService.startCapture)(selectedWindow.id);
+      if (!mounted || generation != _captureSessionGeneration) {
+        if (metrics.running) {
+          unawaited(_stopCaptureOnDispose());
+        }
+        return;
+      }
+
+      setState(() {
+        _captureMetrics = metrics;
+      });
+      if (metrics.running) {
+        _captureStatusTimer?.cancel();
+        _captureStatusTimer = Timer.periodic(
+          const Duration(milliseconds: 500),
+          (_) => _refreshWindowCaptureStatus(),
+        );
+      }
+    } on PlatformException catch (error) {
+      if (mounted) {
+        setState(() {
+          _captureError =
+              'No se pudo iniciar la captura (${error.code}): '
+              '${error.message ?? 'error del sistema'}';
+        });
+      }
+    } on MissingPluginException {
+      if (mounted) {
+        setState(() {
+          _captureError =
+              'La captura de ventanas solo está disponible en Windows.';
+        });
+      }
+    } on FormatException catch (error) {
+      if (mounted) {
+        setState(() {
+          _captureError = error.message;
+        });
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isStartingCapture = false;
+        });
+      }
+    }
+  }
+
+  Future<void> _refreshWindowCaptureStatus() async {
+    if (_isRefreshingCaptureStatus) {
+      return;
+    }
+
+    _isRefreshingCaptureStatus = true;
+    final generation = _captureSessionGeneration;
+    try {
+      final metrics =
+          await (widget.readWindowCaptureStatus ??
+              _windowSourceService.getCaptureStatus)();
+      if (!mounted || generation != _captureSessionGeneration) {
+        return;
+      }
+
+      setState(() {
+        _captureMetrics = metrics;
+        if (metrics.windowClosed) {
+          _captureError = 'La ventana seleccionada se cerró.';
+        }
+      });
+      if (!metrics.running) {
+        _captureStatusTimer?.cancel();
+        _captureStatusTimer = null;
+        await (widget.stopWindowCapture ?? _windowSourceService.stopCapture)();
+      }
+    } on PlatformException catch (error) {
+      _captureStatusTimer?.cancel();
+      _captureStatusTimer = null;
+      if (mounted) {
+        setState(() {
+          _captureError =
+              'Se perdió la conexión con la captura (${error.code}).';
+        });
+      }
+    } on MissingPluginException {
+      _captureStatusTimer?.cancel();
+      _captureStatusTimer = null;
+      if (mounted) {
+        setState(() {
+          _captureError = 'El servicio de captura dejó de estar disponible.';
+        });
+      }
+    } on FormatException catch (error) {
+      _captureStatusTimer?.cancel();
+      _captureStatusTimer = null;
+      if (mounted) {
+        setState(() {
+          _captureError = error.message;
+        });
+      }
+    } finally {
+      _isRefreshingCaptureStatus = false;
+    }
+  }
+
+  Future<void> _stopWindowCapture() async {
+    _captureSessionGeneration++;
+    _captureStatusTimer?.cancel();
+    _captureStatusTimer = null;
+
+    try {
+      await (widget.stopWindowCapture ?? _windowSourceService.stopCapture)();
+      if (mounted) {
+        setState(() {
+          _captureMetrics = null;
+          _captureError = null;
+        });
+      }
+    } on PlatformException catch (error) {
+      if (mounted) {
+        setState(() {
+          _captureError =
+              'No se pudo detener la captura (${error.code}): '
+              '${error.message ?? 'error del sistema'}';
+        });
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isStartingCapture = false;
+        });
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -241,6 +532,14 @@ class _GenerationHomePageState extends State<GenerationHomePage> {
                     metadataError: _metadataError,
                     isReadingMetadata: _isReadingMetadata,
                     onSelectSource: _selectVideo,
+                    selectedWindow: _selectedWindow,
+                    windowSourceError: _windowSourceError,
+                    isLoadingWindowSources: _isLoadingWindowSources,
+                    onSelectWindow: _selectWindow,
+                    captureMetrics: _captureMetrics,
+                    captureError: _captureError,
+                    isStartingCapture: _isStartingCapture,
+                    onToggleCapture: _toggleWindowCapture,
                   ),
                 ),
               ],
@@ -399,6 +698,14 @@ class _Dashboard extends StatelessWidget {
     required this.metadataError,
     required this.isReadingMetadata,
     required this.onSelectSource,
+    required this.selectedWindow,
+    required this.windowSourceError,
+    required this.isLoadingWindowSources,
+    required this.onSelectWindow,
+    required this.captureMetrics,
+    required this.captureError,
+    required this.isStartingCapture,
+    required this.onToggleCapture,
   });
 
   final bool compact;
@@ -407,6 +714,14 @@ class _Dashboard extends StatelessWidget {
   final String? metadataError;
   final bool isReadingMetadata;
   final VoidCallback onSelectSource;
+  final WindowSource? selectedWindow;
+  final String? windowSourceError;
+  final bool isLoadingWindowSources;
+  final VoidCallback onSelectWindow;
+  final WindowCaptureMetrics? captureMetrics;
+  final String? captureError;
+  final bool isStartingCapture;
+  final VoidCallback onToggleCapture;
 
   @override
   Widget build(BuildContext context) {
@@ -436,7 +751,21 @@ class _Dashboard extends StatelessWidget {
                 onSelectSource: onSelectSource,
               ),
               const SizedBox(height: 16),
-              _MetricsRow(frameRate: videoDetails?.frameRate),
+              _WindowSourceCard(
+                selectedWindow: selectedWindow,
+                errorMessage: windowSourceError,
+                isLoading: isLoadingWindowSources,
+                onSelectWindow: onSelectWindow,
+                captureMetrics: captureMetrics,
+                captureError: captureError,
+                isStartingCapture: isStartingCapture,
+                onToggleCapture: onToggleCapture,
+              ),
+              const SizedBox(height: 16),
+              _MetricsRow(
+                frameRate: videoDetails?.frameRate,
+                captureMetrics: captureMetrics,
+              ),
               const SizedBox(height: 16),
               const _InfoCard(),
             ],
@@ -656,10 +985,7 @@ class _SourceCard extends StatelessWidget {
                           : 'FPS no disponible',
                     ].join(' · '),
                     textAlign: TextAlign.center,
-                    style: const TextStyle(
-                      color: _mutedText,
-                      fontSize: 11,
-                    ),
+                    style: const TextStyle(color: _mutedText, fontSize: 11),
                   ),
                   if (videoDetails!.warning != null) ...[
                     const SizedBox(height: 8),
@@ -703,10 +1029,187 @@ class _SourceCard extends StatelessWidget {
   }
 }
 
+class _WindowSourceCard extends StatelessWidget {
+  const _WindowSourceCard({
+    required this.selectedWindow,
+    required this.errorMessage,
+    required this.isLoading,
+    required this.onSelectWindow,
+    required this.captureMetrics,
+    required this.captureError,
+    required this.isStartingCapture,
+    required this.onToggleCapture,
+  });
+
+  final WindowSource? selectedWindow;
+  final String? errorMessage;
+  final bool isLoading;
+  final VoidCallback onSelectWindow;
+  final WindowCaptureMetrics? captureMetrics;
+  final String? captureError;
+  final bool isStartingCapture;
+  final VoidCallback onToggleCapture;
+
+  @override
+  Widget build(BuildContext context) {
+    final selectedWindow = this.selectedWindow;
+
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(20),
+      decoration: BoxDecoration(
+        color: _surface,
+        border: Border.all(color: _border),
+        borderRadius: BorderRadius.circular(16),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Row(
+            children: [
+              Icon(Icons.desktop_windows_outlined, color: _mutedText, size: 17),
+              SizedBox(width: 9),
+              Expanded(
+                child: Text(
+                  'FUENTE DE VENTANA (PRUEBA)',
+                  style: TextStyle(
+                    color: _mutedText,
+                    fontSize: 10,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 0.9,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 14),
+          Text(
+            selectedWindow?.title ?? 'Aún no hay una ventana seleccionada',
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(
+              color: _primaryText,
+              fontSize: 13,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            selectedWindow == null
+                ? 'Se consultará el monitor donde está la ventana para conocer su resolución y frecuencia actuales.'
+                : [
+                    selectedWindow.displayName,
+                    selectedWindow.displayResolution,
+                    selectedWindow.displayRefreshRate,
+                  ].join(' · '),
+            style: const TextStyle(color: _mutedText, fontSize: 11),
+          ),
+          if (errorMessage != null) ...[
+            const SizedBox(height: 10),
+            Text(
+              errorMessage!,
+              style: const TextStyle(color: Color(0xFFFF9A9A), fontSize: 11),
+            ),
+          ],
+          if (captureMetrics != null) ...[
+            const SizedBox(height: 12),
+            Text(
+              captureMetrics!.running
+                  ? 'Capturando ${captureMetrics!.displayResolution} · '
+                        '${_formatFrameRate(captureMetrics!.framesPerSecond)} FPS · '
+                        '${captureMetrics!.framesCaptured} fotogramas recibidos'
+                  : captureMetrics!.windowClosed
+                  ? 'Captura finalizada · ${captureMetrics!.framesCaptured} '
+                        'fotogramas recibidos'
+                  : 'Captura detenida · ${captureMetrics!.framesCaptured} '
+                        'fotogramas recibidos',
+              style: const TextStyle(color: _accent, fontSize: 11),
+            ),
+          ],
+          if (captureError != null) ...[
+            const SizedBox(height: 10),
+            Text(
+              captureError!,
+              style: const TextStyle(color: Color(0xFFFF9A9A), fontSize: 11),
+            ),
+          ],
+          const SizedBox(height: 14),
+          Wrap(
+            spacing: 10,
+            runSpacing: 10,
+            children: [
+              OutlinedButton.icon(
+                onPressed: isLoading || captureMetrics?.running == true
+                    ? null
+                    : onSelectWindow,
+                icon: isLoading
+                    ? const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.desktop_windows_rounded, size: 17),
+                label: Text(
+                  isLoading
+                      ? 'Buscando ventanas…'
+                      : selectedWindow == null
+                      ? 'Seleccionar ventana'
+                      : 'Cambiar ventana',
+                ),
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: _primaryText,
+                  side: const BorderSide(color: _border),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 12,
+                  ),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(9),
+                  ),
+                ),
+              ),
+              FilledButton.icon(
+                onPressed: selectedWindow == null || isStartingCapture
+                    ? null
+                    : onToggleCapture,
+                icon: isStartingCapture
+                    ? const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : Icon(
+                        captureMetrics?.running == true
+                            ? Icons.stop_rounded
+                            : Icons.play_arrow_rounded,
+                        size: 18,
+                      ),
+                label: Text(
+                  isStartingCapture
+                      ? 'Iniciando…'
+                      : captureMetrics?.running == true
+                      ? 'Detener captura'
+                      : 'Iniciar captura',
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          const Text(
+            'Los datos del monitor corresponden al momento de selección. La captura nativa cuenta los fotogramas sin copiarlos a la CPU; la vista previa y la generación aún están pendientes.',
+            style: TextStyle(color: _mutedText, fontSize: 10, height: 1.4),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class _MetricsRow extends StatelessWidget {
-  const _MetricsRow({required this.frameRate});
+  const _MetricsRow({required this.frameRate, required this.captureMetrics});
 
   final double? frameRate;
+  final WindowCaptureMetrics? captureMetrics;
 
   @override
   Widget build(BuildContext context) {
@@ -723,12 +1226,19 @@ class _MetricsRow extends StatelessWidget {
           children: [
             _MetricCard(
               label: 'FPS DE ENTRADA',
-              value: frameRate == null
+              value: captureMetrics?.running == true
+                  ? '${_formatFrameRate(captureMetrics!.framesPerSecond)} FPS'
+                  : frameRate == null
                   ? '—'
                   : '${_formatFrameRate(frameRate!)} FPS',
             ),
             _MetricCard(label: 'FPS DE SALIDA', value: '—'),
-            _MetricCard(label: 'FOTOGRAMAS CREADOS', value: '—'),
+            _MetricCard(
+              label: 'FOTOGRAMAS CAPTURADOS',
+              value: captureMetrics == null
+                  ? '—'
+                  : '${captureMetrics!.framesCaptured}',
+            ),
           ].map((card) => SizedBox(width: cardWidth, child: card)).toList(),
         );
       },

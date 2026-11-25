@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:fpsvideo/main.dart';
 import 'package:fpsvideo/video_metadata.dart';
+import 'package:fpsvideo/window_sources.dart';
 
 void main() {
   test(
@@ -116,6 +117,113 @@ void main() {
       findsOneWidget,
     );
     expect(find.text('FPS no disponible'), findsNothing);
+  });
+
+  testWidgets('shows selected window monitor limits', (
+    WidgetTester tester,
+  ) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: GenerationHomePage(
+          listWindowSources: () async => const [
+            WindowSource(
+              id: 42,
+              title: 'Reproductor de prueba',
+              process: 'player.exe',
+              monitor: r'\\.\DISPLAY2',
+              width: 2560,
+              height: 1440,
+              refreshRate: 165,
+            ),
+          ],
+        ),
+      ),
+    );
+
+    await tester.ensureVisible(find.text('Seleccionar ventana'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Seleccionar ventana'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+
+    expect(find.text('Reproductor de prueba'), findsOneWidget);
+    await tester.tap(find.text('Reproductor de prueba'));
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('Monitor 2'), findsOneWidget);
+    expect(find.textContaining('2560 × 1440'), findsOneWidget);
+    expect(find.textContaining('165 Hz'), findsOneWidget);
+    expect(find.textContaining('player.exe'), findsNothing);
+    expect(
+      find.textContaining('La captura nativa cuenta los fotogramas'),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('starts window capture and displays received frame metrics', (
+    WidgetTester tester,
+  ) async {
+    var statusRequests = 0;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: GenerationHomePage(
+          listWindowSources: () async => const [
+            WindowSource(
+              id: 42,
+              title: 'Reproductor de prueba',
+              process: 'player.exe',
+              monitor: r'\\.\DISPLAY2',
+              width: 2560,
+              height: 1440,
+              refreshRate: 165,
+            ),
+          ],
+          startWindowCapture: (_) async => const WindowCaptureMetrics(
+            running: true,
+            windowClosed: false,
+            framesCaptured: 0,
+            framesPerSecond: 0,
+            width: 2560,
+            height: 1440,
+          ),
+          readWindowCaptureStatus: () async {
+            statusRequests++;
+            return const WindowCaptureMetrics(
+              running: true,
+              windowClosed: false,
+              framesCaptured: 72,
+              framesPerSecond: 144,
+              width: 2560,
+              height: 1440,
+            );
+          },
+          stopWindowCapture: () async {},
+        ),
+      ),
+    );
+
+    await tester.ensureVisible(find.text('Seleccionar ventana'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Seleccionar ventana'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.tap(find.text('Reproductor de prueba'));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Iniciar captura'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Detener captura'), findsOneWidget);
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.pump();
+
+    expect(statusRequests, greaterThanOrEqualTo(1));
+    expect(
+      find.text('Capturando 2560 × 1440 · 144 FPS · 72 fotogramas recibidos'),
+      findsOneWidget,
+    );
+    expect(find.text('72'), findsOneWidget);
+    expect(find.text('Detener captura'), findsOneWidget);
   });
 
   testWidgets('fits a narrow desktop window without layout errors', (
