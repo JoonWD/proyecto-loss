@@ -2,6 +2,7 @@
 
 #include <d3d11.h>
 #include <d3d11_4.h>
+#include <d3dcompiler.h>
 #include <dxgi1_2.h>
 #include <windows.graphics.capture.interop.h>
 #include <windows.graphics.directx.direct3d11.interop.h>
@@ -27,6 +28,27 @@ namespace directx = winrt::Windows::Graphics::DirectX;
 namespace direct3d = winrt::Windows::Graphics::DirectX::Direct3D11;
 
 constexpr auto kFrameRateWindow = std::chrono::milliseconds(500);
+
+constexpr char kTemporalDifferenceShader[] = R"(
+Texture2D<float4> PreviousFrame : register(t0);
+Texture2D<float4> CurrentFrame : register(t1);
+RWTexture2D<float4> DifferenceFrame : register(u0);
+
+[numthreads(8, 8, 1)]
+void main(uint3 thread_id : SV_DispatchThreadID) {
+  uint width;
+  uint height;
+  DifferenceFrame.GetDimensions(width, height);
+  if (thread_id.x >= width || thread_id.y >= height) {
+    return;
+  }
+
+  const int3 pixel = int3(thread_id.xy, 0);
+  const float3 previous = PreviousFrame.Load(pixel).rgb;
+  const float3 current = CurrentFrame.Load(pixel).rgb;
+  DifferenceFrame[thread_id.xy] = float4(abs(current - previous), 1.0);
+}
+)";
 
 struct CaptureDevice {
   direct3d::IDirect3DDevice winrt_device{nullptr};
@@ -111,14 +133,24 @@ struct WindowCaptureSession::State {
   bool window_closed = false;
   unsigned long long frames_captured = 0;
   unsigned long long gpu_frames_queued = 0;
+  unsigned long long gpu_comparisons = 0;
   unsigned int gpu_frames_ready = 0;
   int width = 0;
   int height = 0;
+  int gpu_resource_width = 0;
+  int gpu_resource_height = 0;
+  DXGI_FORMAT gpu_resource_format = DXGI_FORMAT_UNKNOWN;
+  bool gpu_resource_setup_attempted = false;
   size_t next_gpu_texture_index = 0;
   std::string gpu_pipeline_error;
   Microsoft::WRL::ComPtr<ID3D11Device> d3d_device;
   Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
   std::array<Microsoft::WRL::ComPtr<ID3D11Texture2D>, 2> gpu_frame_textures;
+  std::array<Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>, 2>
+      gpu_frame_views;
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> difference_texture;
+  Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> difference_view;
+  Microsoft::WRL::ComPtr<ID3D11ComputeShader> temporal_difference_shader;
   std::deque<FrameSample> recent_frames;
 };
 
@@ -139,6 +171,22 @@ WindowCaptureSession::WindowCaptureSession(HWND window)
   auto device = capture_device.winrt_device;
   state_->d3d_device = capture_device.d3d_device;
   state_->context = capture_device.context;
+
+  Microsoft::WRL::ComPtr<ID3DBlob> shader_bytecode;
+  HRESULT shader_result = D3DCompile(
+      kTemporalDifferenceShader, sizeof(kTemporalDifferenceShader) - 1,
+      "temporal_difference.hlsl", nullptr, nullptr, "main", "cs_5_0",
+      D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
+      &shader_bytecode, nullptr);
+  if (SUCCEEDED(shader_result)) {
+    shader_result = state_->d3d_device->CreateComputeShader(
+        shader_bytecode->GetBufferPointer(), shader_bytecode->GetBufferSize(),
+        nullptr, &state_->temporal_difference_shader);
+  }
+  if (FAILED(shader_result)) {
+    state_->gpu_pipeline_error =
+        "No se pudo preparar el shader de comparación temporal en GPU.";
+  }
 
   auto interop = winrt::get_activation_factory<capture::GraphicsCaptureItem,
                                                 IGraphicsCaptureItemInterop>();
@@ -230,20 +278,26 @@ WindowCaptureSession::WindowCaptureSession(HWND window)
             processing_description.CPUAccessFlags = 0;
             processing_description.MiscFlags = 0;
 
-            bool needs_new_textures =
-                !state->gpu_frame_textures[0] ||
-                !state->gpu_frame_textures[1];
-            if (!needs_new_textures) {
-              D3D11_TEXTURE2D_DESC current_description{};
-              state->gpu_frame_textures[0]->GetDesc(&current_description);
-              needs_new_textures =
-                  current_description.Width != processing_description.Width ||
-                  current_description.Height !=
-                      processing_description.Height ||
-                  current_description.Format != processing_description.Format;
-            }
-            if (needs_new_textures) {
+            const bool resource_size_changed =
+                !state->gpu_resource_setup_attempted ||
+                state->gpu_resource_width !=
+                    static_cast<int>(processing_description.Width) ||
+                state->gpu_resource_height !=
+                    static_cast<int>(processing_description.Height) ||
+                state->gpu_resource_format != processing_description.Format;
+            if (resource_size_changed) {
+              state->gpu_resource_setup_attempted = true;
+              state->gpu_resource_width =
+                  static_cast<int>(processing_description.Width);
+              state->gpu_resource_height =
+                  static_cast<int>(processing_description.Height);
+              state->gpu_resource_format = processing_description.Format;
+              state->gpu_frames_ready = 0;
+              state->next_gpu_texture_index = 0;
               state->gpu_frame_textures = {};
+              state->gpu_frame_views = {};
+              state->difference_texture.Reset();
+              state->difference_view.Reset();
               HRESULT create_result = state->d3d_device->CreateTexture2D(
                   &processing_description, nullptr,
                   &state->gpu_frame_textures[0]);
@@ -252,15 +306,54 @@ WindowCaptureSession::WindowCaptureSession(HWND window)
                     &processing_description, nullptr,
                     &state->gpu_frame_textures[1]);
               }
+              if (SUCCEEDED(create_result) &&
+                  state->temporal_difference_shader) {
+                create_result = state->d3d_device->CreateShaderResourceView(
+                    state->gpu_frame_textures[0].Get(), nullptr,
+                    &state->gpu_frame_views[0]);
+              }
+              if (SUCCEEDED(create_result) &&
+                  state->temporal_difference_shader) {
+                create_result = state->d3d_device->CreateShaderResourceView(
+                    state->gpu_frame_textures[1].Get(), nullptr,
+                    &state->gpu_frame_views[1]);
+              }
+              if (SUCCEEDED(create_result) &&
+                  state->temporal_difference_shader) {
+                D3D11_TEXTURE2D_DESC difference_description{};
+                difference_description.Width =
+                    processing_description.Width;
+                difference_description.Height =
+                    processing_description.Height;
+                difference_description.MipLevels = 1;
+                difference_description.ArraySize = 1;
+                difference_description.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                difference_description.SampleDesc.Count = 1;
+                difference_description.Usage = D3D11_USAGE_DEFAULT;
+                difference_description.BindFlags =
+                    D3D11_BIND_UNORDERED_ACCESS;
+                create_result = state->d3d_device->CreateTexture2D(
+                    &difference_description, nullptr,
+                    &state->difference_texture);
+              }
+              if (SUCCEEDED(create_result) &&
+                  state->temporal_difference_shader) {
+                create_result = state->d3d_device->CreateUnorderedAccessView(
+                    state->difference_texture.Get(), nullptr,
+                    &state->difference_view);
+              }
               if (FAILED(create_result)) {
                 state->gpu_frame_textures = {};
-                state->gpu_frames_ready = 0;
+                state->gpu_frame_views = {};
+                state->difference_texture.Reset();
+                state->difference_view.Reset();
                 state->gpu_pipeline_error =
-                    "No se pudieron crear los buffers GPU de captura.";
-              } else {
-                state->gpu_frames_ready = 0;
-                state->next_gpu_texture_index = 0;
+                    "No se pudieron crear los recursos de procesamiento GPU.";
+              } else if (state->temporal_difference_shader) {
                 state->gpu_pipeline_error.clear();
+              } else {
+                state->gpu_pipeline_error =
+                    "No se pudo preparar el shader de comparación temporal en GPU.";
               }
             }
 
@@ -274,7 +367,36 @@ WindowCaptureSession::WindowCaptureSession(HWND window)
               state->gpu_frames_ready =
                   std::min(state->gpu_frames_ready + 1, 2u);
               ++state->gpu_frames_queued;
-              state->gpu_pipeline_error.clear();
+              if (state->gpu_frames_ready >= 2 &&
+                  state->temporal_difference_shader &&
+                  state->gpu_frame_views[0] && state->gpu_frame_views[1] &&
+                  state->difference_view) {
+                ID3D11ShaderResourceView* input_views[] = {
+                    state->gpu_frame_views[1 - write_index].Get(),
+                    state->gpu_frame_views[write_index].Get(),
+                };
+                ID3D11UnorderedAccessView* output_views[] = {
+                    state->difference_view.Get(),
+                };
+                state->context->CSSetShader(
+                    state->temporal_difference_shader.Get(), nullptr, 0);
+                state->context->CSSetShaderResources(0, 2, input_views);
+                state->context->CSSetUnorderedAccessViews(
+                    0, 1, output_views, nullptr);
+                state->context->Dispatch(
+                    (processing_description.Width + 7) / 8,
+                    (processing_description.Height + 7) / 8, 1);
+                ID3D11ShaderResourceView* null_input_views[] = {
+                    nullptr, nullptr,
+                };
+                ID3D11UnorderedAccessView* null_output_views[] = {nullptr};
+                state->context->CSSetShaderResources(0, 2, null_input_views);
+                state->context->CSSetUnorderedAccessViews(
+                    0, 1, null_output_views, nullptr);
+                state->context->CSSetShader(nullptr, nullptr, 0);
+                ++state->gpu_comparisons;
+                state->gpu_pipeline_error.clear();
+              }
             }
           } catch (const winrt::hresult_error&) {
             std::lock_guard<std::mutex> lock(state->mutex);
@@ -316,6 +438,9 @@ void WindowCaptureSession::Stop() {
     std::lock_guard<std::mutex> lock(state_->mutex);
     state_->running = false;
     state_->gpu_frame_textures = {};
+    state_->gpu_frame_views = {};
+    state_->difference_texture.Reset();
+    state_->difference_view.Reset();
     state_->gpu_frames_ready = 0;
   }
 
@@ -365,6 +490,7 @@ WindowCaptureMetrics WindowCaptureSession::GetMetrics() const {
       state_->width,
       state_->height,
       state_->gpu_frames_queued,
+      state_->gpu_comparisons,
       state_->gpu_frames_ready >= 2,
       state_->gpu_pipeline_error,
   };

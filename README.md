@@ -15,8 +15,10 @@ resolución y una tendencia de los FPS capturados durante los últimos 30 segund
 La medición usa las marcas de tiempo del compositor de Windows; puede diferir
 del contador interno de FPS que muestra un juego. Los fotogramas permanecen en
 GPU mediante dos buffers D3D11 consecutivos, independientes de la vista previa
-de Flutter y sin lectura de píxeles a la CPU. Esta preparación es una base para
-el futuro procesamiento temporal; aún no aplica efectos ni genera fotogramas.
+de Flutter y sin lectura de píxeles a la CPU. Un shader de cómputo experimental
+calcula la diferencia por píxel entre dos capturas y conserva el resultado en
+GPU. Esta prueba no genera fotogramas intermedios ni debe confundirse con
+interpolación.
 En sistemas compatibles, el cursor del sistema se excluye; los cambios visuales
 de la aplicación provocados por el mouse (como controles o efectos al pasar por
 encima) sí cuentan como fotogramas. La generación de cuadros intermedios sigue

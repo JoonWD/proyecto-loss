@@ -1191,6 +1191,12 @@ class _WindowSourceCard extends StatelessWidget {
               '${captureMetrics!.gpuFramePairReady ? ' · par consecutivo listo' : ''}',
               style: const TextStyle(color: _mutedText, fontSize: 10),
             ),
+            const SizedBox(height: 6),
+            Text(
+              'Comparaciones temporales GPU: '
+              '${captureMetrics!.gpuComparisons}',
+              style: const TextStyle(color: _mutedText, fontSize: 10),
+            ),
           ],
           if (captureMetrics?.gpuPipelineError case final gpuPipelineError?)
             if (gpuPipelineError.isNotEmpty) ...[
@@ -1403,8 +1409,8 @@ class _InfoCard extends StatelessWidget {
                 ),
                 SizedBox(height: 5),
                 Text(
-                  'El motor analiza imágenes consecutivas y calcula fotogramas intermedios. '
-                  'El procesamiento aún no está conectado en esta versión.',
+                  'El prototipo compara fotogramas consecutivos en GPU. '
+                  'La estimación de movimiento y la generación de fotogramas intermedios siguen pendientes.',
                   style: TextStyle(
                     color: _mutedText,
                     fontSize: 11,

@@ -128,6 +128,7 @@ class WindowCaptureMetrics {
     required this.width,
     required this.height,
     this.gpuFramesQueued = 0,
+    this.gpuComparisons = 0,
     this.gpuFramePairReady = false,
     this.gpuPipelineError,
   });
@@ -139,6 +140,7 @@ class WindowCaptureMetrics {
   final int width;
   final int height;
   final int gpuFramesQueued;
+  final int gpuComparisons;
   final bool gpuFramePairReady;
   final String? gpuPipelineError;
 
@@ -153,6 +155,7 @@ class WindowCaptureMetrics {
     final width = map['width'];
     final height = map['height'];
     final gpuFramesQueued = map['gpuFramesQueued'];
+    final gpuComparisons = map['gpuComparisons'];
     final gpuFramePairReady = map['gpuFramePairReady'];
     final gpuPipelineError = map['gpuPipelineError'];
 
@@ -163,6 +166,7 @@ class WindowCaptureMetrics {
         width is! int ||
         height is! int ||
         (gpuFramesQueued != null && gpuFramesQueued is! int) ||
+        (gpuComparisons != null && gpuComparisons is! int) ||
         (gpuFramePairReady != null && gpuFramePairReady is! bool) ||
         (gpuPipelineError != null && gpuPipelineError is! String)) {
       throw const FormatException(
@@ -181,6 +185,7 @@ class WindowCaptureMetrics {
       width: width,
       height: height,
       gpuFramesQueued: gpuFramesQueued is int ? gpuFramesQueued : 0,
+      gpuComparisons: gpuComparisons is int ? gpuComparisons : 0,
       gpuFramePairReady: gpuFramePairReady is bool && gpuFramePairReady,
       gpuPipelineError: parsedGpuPipelineError,
     );

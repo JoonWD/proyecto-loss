@@ -36,6 +36,10 @@ void main() {
     expect(find.text('Sin archivo seleccionado'), findsOneWidget);
     expect(find.text('Añadir'), findsOneWidget);
     expect(find.text('EN DESARROLLO'), findsOneWidget);
+    expect(
+      find.textContaining('compara fotogramas consecutivos en GPU'),
+      findsOneWidget,
+    );
     expect(find.text('0'), findsNothing);
   });
 
@@ -241,6 +245,7 @@ void main() {
               width: 2560,
               height: 1440,
               gpuFramesQueued: 72,
+              gpuComparisons: 70,
               gpuFramePairReady: true,
             );
           },
@@ -270,6 +275,7 @@ void main() {
       find.text('Copias GPU enviadas: 72 · par consecutivo listo'),
       findsOneWidget,
     );
+    expect(find.text('Comparaciones temporales GPU: 70'), findsOneWidget);
     expect(find.textContaining('fotogramas recibidos'), findsNothing);
     expect(find.text('144 FPS'), findsOneWidget);
     expect(find.text('Detener captura'), findsOneWidget);
@@ -289,11 +295,13 @@ void main() {
       'width': 1920,
       'height': 1080,
       'gpuFramesQueued': 3,
+      'gpuComparisons': 2,
       'gpuFramePairReady': true,
       'gpuPipelineError': null,
     });
 
     expect(metrics.gpuFramesQueued, 3);
+    expect(metrics.gpuComparisons, 2);
     expect(metrics.gpuFramePairReady, isTrue);
     expect(metrics.gpuPipelineError, isNull);
   });
