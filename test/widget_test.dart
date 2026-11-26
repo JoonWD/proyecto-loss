@@ -1,8 +1,10 @@
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:cross_file/cross_file.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:fpsvideo/fps_trend_chart.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:fpsvideo/main.dart';
 import 'package:fpsvideo/video_metadata.dart';
@@ -31,8 +33,8 @@ void main() {
     await tester.pumpWidget(const FPSVideoApp());
 
     expect(find.text('Generación de fotogramas'), findsOneWidget);
-    expect(find.text('Aún no hay una fuente seleccionada'), findsOneWidget);
-    expect(find.text('Seleccionar video'), findsOneWidget);
+    expect(find.text('Sin archivo seleccionado'), findsOneWidget);
+    expect(find.text('Añadir'), findsOneWidget);
     expect(find.text('EN DESARROLLO'), findsOneWidget);
     expect(find.text('0'), findsNothing);
   });
@@ -53,16 +55,59 @@ void main() {
       ),
     );
 
-    await tester.tap(find.text('Seleccionar video'));
+    await tester.tap(find.text('Añadir'));
     await tester.pumpAndSettle();
 
     expect(find.text('demo.mp4'), findsOneWidget);
-    expect(find.text('Cambiar video'), findsOneWidget);
+    expect(find.text('Cambiar'), findsOneWidget);
     expect(find.textContaining('1.5 MB'), findsOneWidget);
     expect(
-      find.textContaining('El motor de generación aún no está conectado.'),
+      find.textContaining('Los metadatos no alimentan la captura de ventanas.'),
       findsOneWidget,
     );
+  });
+
+  testWidgets('clears the selected video and ignores pending metadata', (
+    WidgetTester tester,
+  ) async {
+    final metadata = Completer<VideoDetails?>();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: GenerationHomePage(
+          pickVideo: () async => VideoSource(
+            name: 'demo.mp4',
+            uri: Uri.file('C:\\demo.mp4'),
+            sizeBytes: 1572864,
+          ),
+          readVideoMetadata: (_) => metadata.future,
+        ),
+      ),
+    );
+
+    await tester.tap(find.text('Añadir'));
+    await tester.pump();
+    expect(find.text('Cambiar'), findsOneWidget);
+    expect(find.text('Limpiar'), findsOneWidget);
+
+    await tester.tap(find.text('Limpiar'));
+    await tester.pump();
+
+    expect(find.text('Sin archivo seleccionado'), findsOneWidget);
+    expect(find.text('Añadir'), findsOneWidget);
+    expect(find.text('Limpiar'), findsNothing);
+
+    metadata.complete(
+      const VideoDetails(
+        duration: Duration(minutes: 2),
+        width: 1920,
+        height: 1080,
+        frameRate: 60,
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('Sin archivo seleccionado'), findsOneWidget);
+    expect(find.textContaining('1920 × 1080'), findsNothing);
   });
 
   testWidgets('shows duration, resolution, and source frame rate', (
@@ -86,7 +131,7 @@ void main() {
       ),
     );
 
-    await tester.tap(find.text('Seleccionar video'));
+    await tester.tap(find.text('Añadir'));
     await tester.pumpAndSettle();
 
     expect(find.textContaining('1920 × 1080'), findsOneWidget);
@@ -109,7 +154,7 @@ void main() {
       ),
     );
 
-    await tester.tap(find.text('Seleccionar video'));
+    await tester.tap(find.text('Añadir'));
     await tester.pumpAndSettle();
 
     expect(
@@ -218,12 +263,15 @@ void main() {
     await tester.pump();
 
     expect(statusRequests, greaterThanOrEqualTo(1));
-    expect(
-      find.text('Capturando 2560 × 1440 · 144 FPS · 72 fotogramas recibidos'),
-      findsOneWidget,
-    );
-    expect(find.text('72'), findsOneWidget);
+    expect(find.text('Captura activa · 2560 × 1440'), findsOneWidget);
+    expect(find.textContaining('fotogramas recibidos'), findsNothing);
+    expect(find.text('144 FPS'), findsOneWidget);
     expect(find.text('Detener captura'), findsOneWidget);
+    expect(find.text('TENDENCIA DE FPS'), findsOneWidget);
+    expect(find.text('FPS CAPTURADOS'), findsOneWidget);
+    expect(find.text('FOTOGRAMAS CAPTURADOS'), findsNothing);
+    final trend = tester.widget<FpsTrendChart>(find.byType(FpsTrendChart));
+    expect(trend.points.length, greaterThan(1));
   });
 
   testWidgets('fits a narrow desktop window without layout errors', (

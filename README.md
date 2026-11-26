@@ -11,10 +11,15 @@ actual no se obtuvieron resolución ni FPS.
 
 La fase actual permite seleccionar una ventana de Windows y capturar sus
 fotogramas con Windows Graphics Capture y Direct3D 11. La aplicación muestra la
-resolución y los FPS recibidos; los fotogramas permanecen en la GPU y todavía no
-se presentan en una vista previa ni se procesan para generar cuadros
-intermedios. La captura requiere Windows 10 versión 1903 o posterior y depende
-de que Windows permita capturar el contenido de la ventana.
+resolución y una tendencia de los FPS capturados durante los últimos 30 segundos.
+La medición usa las marcas de tiempo del compositor de Windows; puede diferir
+del contador interno de FPS que muestra un juego. Los fotogramas permanecen en
+la GPU. En sistemas compatibles, el cursor del sistema se excluye; los cambios
+visuales de la aplicación provocados por el mouse (como controles o efectos al
+pasar por encima) sí cuentan como fotogramas. Todavía no se presentan en una
+vista previa ni se procesan para generar cuadros intermedios. La captura requiere
+Windows 10 versión 1903 o posterior y depende de que Windows permita capturar el
+contenido de la ventana.
 
 El monitor asociado, su resolución y frecuencia de refresco se muestran para
 informar las decisiones futuras de salida. La captura elige el adaptador gráfico

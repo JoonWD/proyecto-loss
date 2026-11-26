@@ -4,6 +4,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'fps_trend_chart.dart';
 import 'video_metadata.dart';
 import 'window_sources.dart';
 
@@ -136,6 +137,7 @@ class _GenerationHomePageState extends State<GenerationHomePage> {
   String? _windowSourceError;
   var _isLoadingWindowSources = false;
   WindowCaptureMetrics? _captureMetrics;
+  List<FpsTrendPoint> _captureTrendPoints = const [];
   String? _captureError;
   var _isStartingCapture = false;
   var _isRefreshingCaptureStatus = false;
@@ -254,6 +256,16 @@ class _GenerationHomePageState extends State<GenerationHomePage> {
     });
   }
 
+  void _clearSelectedVideo() {
+    _metadataRequestId++;
+    setState(() {
+      _selectedFile = null;
+      _videoDetails = null;
+      _metadataError = null;
+      _isReadingMetadata = false;
+    });
+  }
+
   Future<VideoSource?> _pickLocalVideo() async {
     final file = await FilePicker.pickFile(type: FileType.video);
     if (file == null) {
@@ -327,6 +339,7 @@ class _GenerationHomePageState extends State<GenerationHomePage> {
           _selectedWindow = selected;
           _windowSourceError = null;
           _captureMetrics = null;
+          _captureTrendPoints = const [];
           _captureError = null;
         });
       }
@@ -374,6 +387,7 @@ class _GenerationHomePageState extends State<GenerationHomePage> {
       _isStartingCapture = true;
       _captureError = null;
       _captureMetrics = null;
+      _captureTrendPoints = const [];
     });
 
     try {
@@ -389,11 +403,19 @@ class _GenerationHomePageState extends State<GenerationHomePage> {
 
       setState(() {
         _captureMetrics = metrics;
+        if (metrics.running) {
+          _captureTrendPoints = [
+            FpsTrendPoint(
+              timestamp: DateTime.now(),
+              framesPerSecond: metrics.framesPerSecond,
+            ),
+          ];
+        }
       });
       if (metrics.running) {
         _captureStatusTimer?.cancel();
         _captureStatusTimer = Timer.periodic(
-          const Duration(milliseconds: 500),
+          const Duration(milliseconds: 250),
           (_) => _refreshWindowCaptureStatus(),
         );
       }
@@ -444,6 +466,7 @@ class _GenerationHomePageState extends State<GenerationHomePage> {
 
       setState(() {
         _captureMetrics = metrics;
+        _recordCaptureTrendPoint(metrics.framesPerSecond);
         if (metrics.windowClosed) {
           _captureError = 'La ventana seleccionada se cerró.';
         }
@@ -481,6 +504,16 @@ class _GenerationHomePageState extends State<GenerationHomePage> {
     } finally {
       _isRefreshingCaptureStatus = false;
     }
+  }
+
+  void _recordCaptureTrendPoint(double framesPerSecond) {
+    final now = DateTime.now();
+    final cutoff = now.subtract(fpsTrendWindow);
+    _captureTrendPoints = [
+      for (final point in _captureTrendPoints)
+        if (point.timestamp.isAfter(cutoff)) point,
+      FpsTrendPoint(timestamp: now, framesPerSecond: framesPerSecond),
+    ];
   }
 
   Future<void> _stopWindowCapture() async {
@@ -532,11 +565,13 @@ class _GenerationHomePageState extends State<GenerationHomePage> {
                     metadataError: _metadataError,
                     isReadingMetadata: _isReadingMetadata,
                     onSelectSource: _selectVideo,
+                    onClearSource: _clearSelectedVideo,
                     selectedWindow: _selectedWindow,
                     windowSourceError: _windowSourceError,
                     isLoadingWindowSources: _isLoadingWindowSources,
                     onSelectWindow: _selectWindow,
                     captureMetrics: _captureMetrics,
+                    captureTrendPoints: _captureTrendPoints,
                     captureError: _captureError,
                     isStartingCapture: _isStartingCapture,
                     onToggleCapture: _toggleWindowCapture,
@@ -698,11 +733,13 @@ class _Dashboard extends StatelessWidget {
     required this.metadataError,
     required this.isReadingMetadata,
     required this.onSelectSource,
+    required this.onClearSource,
     required this.selectedWindow,
     required this.windowSourceError,
     required this.isLoadingWindowSources,
     required this.onSelectWindow,
     required this.captureMetrics,
+    required this.captureTrendPoints,
     required this.captureError,
     required this.isStartingCapture,
     required this.onToggleCapture,
@@ -714,11 +751,13 @@ class _Dashboard extends StatelessWidget {
   final String? metadataError;
   final bool isReadingMetadata;
   final VoidCallback onSelectSource;
+  final VoidCallback onClearSource;
   final WindowSource? selectedWindow;
   final String? windowSourceError;
   final bool isLoadingWindowSources;
   final VoidCallback onSelectWindow;
   final WindowCaptureMetrics? captureMetrics;
+  final List<FpsTrendPoint> captureTrendPoints;
   final String? captureError;
   final bool isStartingCapture;
   final VoidCallback onToggleCapture;
@@ -749,6 +788,7 @@ class _Dashboard extends StatelessWidget {
                 metadataError: metadataError,
                 isReadingMetadata: isReadingMetadata,
                 onSelectSource: onSelectSource,
+                onClearSource: onClearSource,
               ),
               const SizedBox(height: 16),
               _WindowSourceCard(
@@ -765,6 +805,7 @@ class _Dashboard extends StatelessWidget {
               _MetricsRow(
                 frameRate: videoDetails?.frameRate,
                 captureMetrics: captureMetrics,
+                captureTrendPoints: captureTrendPoints,
               ),
               const SizedBox(height: 16),
               const _InfoCard(),
@@ -856,6 +897,7 @@ class _SourceCard extends StatelessWidget {
     required this.metadataError,
     required this.isReadingMetadata,
     required this.onSelectSource,
+    required this.onClearSource,
   });
 
   final bool compact;
@@ -864,6 +906,7 @@ class _SourceCard extends StatelessWidget {
   final String? metadataError;
   final bool isReadingMetadata;
   final VoidCallback onSelectSource;
+  final VoidCallback onClearSource;
 
   @override
   Widget build(BuildContext context) {
@@ -872,107 +915,149 @@ class _SourceCard extends StatelessWidget {
 
     return Container(
       width: double.infinity,
-      padding: EdgeInsets.all(compact ? 20 : 26),
+      padding: EdgeInsets.all(compact ? 14 : 16),
       decoration: BoxDecoration(
         color: _surface,
         border: Border.all(color: _border),
-        borderRadius: BorderRadius.circular(16),
+        borderRadius: BorderRadius.circular(14),
       ),
-      child: Column(
+      child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const Row(
-            children: [
-              Icon(Icons.input_rounded, color: _mutedText, size: 17),
-              SizedBox(width: 9),
-              Text(
-                'FUENTE DE VIDEO',
-                style: TextStyle(
-                  color: _mutedText,
-                  fontSize: 10,
-                  fontWeight: FontWeight.w700,
-                  letterSpacing: 0.9,
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 20),
           Container(
-            width: double.infinity,
-            padding: EdgeInsets.symmetric(
-              horizontal: 18,
-              vertical: compact ? 24 : 30,
-            ),
+            width: 36,
+            height: 36,
             decoration: BoxDecoration(
-              color: _background,
-              borderRadius: BorderRadius.circular(12),
-              border: Border.all(color: _border),
+              color: _accent.withValues(alpha: 0.1),
+              borderRadius: BorderRadius.circular(10),
             ),
+            child: const Icon(
+              Icons.video_library_outlined,
+              color: _accent,
+              size: 19,
+            ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
             child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Container(
-                  width: 46,
-                  height: 46,
-                  decoration: BoxDecoration(
-                    color: Colors.white.withValues(alpha: 0.04),
-                    borderRadius: BorderRadius.circular(14),
-                  ),
-                  child: const Icon(
-                    Icons.video_library_outlined,
-                    color: _mutedText,
-                    size: 23,
-                  ),
+                Row(
+                  children: [
+                    const Expanded(
+                      child: Text(
+                        'ARCHIVO LOCAL · OPCIONAL',
+                        style: TextStyle(
+                          color: _mutedText,
+                          fontSize: 9,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: 0.65,
+                        ),
+                      ),
+                    ),
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.end,
+                      children: [
+                        Tooltip(
+                          message: selectedFile == null
+                              ? 'Seleccionar video local'
+                              : 'Cambiar video',
+                          child: TextButton.icon(
+                            onPressed: onSelectSource,
+                            icon: Icon(
+                              selectedFile == null
+                                  ? Icons.add_rounded
+                                  : Icons.swap_horiz_rounded,
+                              size: 16,
+                            ),
+                            label: Text(
+                              selectedFile == null ? 'Añadir' : 'Cambiar',
+                            ),
+                            style: TextButton.styleFrom(
+                              foregroundColor: _mutedText,
+                              visualDensity: VisualDensity.compact,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                              ),
+                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            ),
+                          ),
+                        ),
+                        if (selectedFile != null)
+                          Tooltip(
+                            message: 'Quitar video seleccionado',
+                            child: TextButton.icon(
+                              onPressed: onClearSource,
+                              icon: const Icon(Icons.close_rounded, size: 15),
+                              label: const Text('Limpiar'),
+                              style: TextButton.styleFrom(
+                                foregroundColor: _mutedText,
+                                visualDensity: VisualDensity.compact,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                ),
+                                tapTargetSize:
+                                    MaterialTapTargetSize.shrinkWrap,
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ],
                 ),
-                const SizedBox(height: 14),
                 Text(
-                  selectedFile?.name ?? 'Aún no hay una fuente seleccionada',
-                  maxLines: 2,
+                  selectedFile?.name ?? 'Sin archivo seleccionado',
+                  maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  textAlign: TextAlign.center,
                   style: const TextStyle(
                     color: _primaryText,
-                    fontSize: 14,
+                    fontSize: 12,
                     fontWeight: FontWeight.w600,
                   ),
                 ),
-                const SizedBox(height: 6),
-                Text(
-                  selectedFile == null
-                      ? 'Selecciona un video local para preparar la prueba de generación.'
-                      : '${sizeBytes == null ? 'Tamaño no disponible' : _formatFileSize(sizeBytes)} · '
-                            'El motor de generación aún no está conectado.',
-                  textAlign: TextAlign.center,
-                  style: const TextStyle(color: _mutedText, fontSize: 11),
-                ),
+                const SizedBox(height: 3),
+                if (selectedFile == null)
+                  const Text(
+                    'Consulta metadatos; no inicia la captura ni la reproducción.',
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(color: _mutedText, fontSize: 10),
+                  )
+                else
+                  Text(
+                    '${sizeBytes == null ? 'Tamaño no disponible' : _formatFileSize(sizeBytes)} · '
+                    'Los metadatos no alimentan la captura de ventanas.',
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(color: _mutedText, fontSize: 10),
+                  ),
                 if (isReadingMetadata) ...[
-                  const SizedBox(height: 14),
+                  const SizedBox(height: 7),
                   const Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
                     children: [
                       SizedBox(
-                        width: 14,
-                        height: 14,
+                        width: 12,
+                        height: 12,
                         child: CircularProgressIndicator(strokeWidth: 2),
                       ),
-                      SizedBox(width: 9),
+                      SizedBox(width: 8),
                       Text(
-                        'Leyendo datos del video…',
-                        style: TextStyle(color: _mutedText, fontSize: 11),
+                        'Leyendo metadatos…',
+                        style: TextStyle(color: _mutedText, fontSize: 10),
                       ),
                     ],
                   ),
                 ] else if (metadataError != null) ...[
-                  const SizedBox(height: 12),
+                  const SizedBox(height: 6),
                   Text(
                     metadataError!,
-                    textAlign: TextAlign.center,
                     style: const TextStyle(
                       color: Color(0xFFFF9A9A),
-                      fontSize: 11,
+                      fontSize: 10,
                     ),
                   ),
                 ] else if (videoDetails != null) ...[
-                  const SizedBox(height: 12),
+                  const SizedBox(height: 5),
                   Text(
                     [
                       videoDetails!.width != null &&
@@ -984,14 +1069,12 @@ class _SourceCard extends StatelessWidget {
                           ? '${_formatFrameRate(videoDetails!.frameRate!)} FPS'
                           : 'FPS no disponible',
                     ].join(' · '),
-                    textAlign: TextAlign.center,
-                    style: const TextStyle(color: _mutedText, fontSize: 11),
+                    style: const TextStyle(color: _mutedText, fontSize: 10),
                   ),
                   if (videoDetails!.warning != null) ...[
-                    const SizedBox(height: 8),
+                    const SizedBox(height: 5),
                     Text(
                       videoDetails!.warning!,
-                      textAlign: TextAlign.center,
                       style: const TextStyle(
                         color: Color(0xFFFFC979),
                         fontSize: 10,
@@ -999,27 +1082,6 @@ class _SourceCard extends StatelessWidget {
                     ),
                   ],
                 ],
-                const SizedBox(height: 18),
-                OutlinedButton.icon(
-                  onPressed: onSelectSource,
-                  icon: const Icon(Icons.add_rounded, size: 18),
-                  label: Text(
-                    selectedFile == null
-                        ? 'Seleccionar video'
-                        : 'Cambiar video',
-                  ),
-                  style: OutlinedButton.styleFrom(
-                    foregroundColor: _primaryText,
-                    side: const BorderSide(color: _border),
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 16,
-                      vertical: 13,
-                    ),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(9),
-                    ),
-                  ),
-                ),
               ],
             ),
           ),
@@ -1115,14 +1177,10 @@ class _WindowSourceCard extends StatelessWidget {
             const SizedBox(height: 12),
             Text(
               captureMetrics!.running
-                  ? 'Capturando ${captureMetrics!.displayResolution} · '
-                        '${_formatFrameRate(captureMetrics!.framesPerSecond)} FPS · '
-                        '${captureMetrics!.framesCaptured} fotogramas recibidos'
+                  ? 'Captura activa · ${captureMetrics!.displayResolution}'
                   : captureMetrics!.windowClosed
-                  ? 'Captura finalizada · ${captureMetrics!.framesCaptured} '
-                        'fotogramas recibidos'
-                  : 'Captura detenida · ${captureMetrics!.framesCaptured} '
-                        'fotogramas recibidos',
+                  ? 'Captura finalizada'
+                  : 'Captura detenida',
               style: const TextStyle(color: _accent, fontSize: 11),
             ),
           ],
@@ -1206,10 +1264,15 @@ class _WindowSourceCard extends StatelessWidget {
 }
 
 class _MetricsRow extends StatelessWidget {
-  const _MetricsRow({required this.frameRate, required this.captureMetrics});
+  const _MetricsRow({
+    required this.frameRate,
+    required this.captureMetrics,
+    required this.captureTrendPoints,
+  });
 
   final double? frameRate;
   final WindowCaptureMetrics? captureMetrics;
+  final List<FpsTrendPoint> captureTrendPoints;
 
   @override
   Widget build(BuildContext context) {
@@ -1223,23 +1286,26 @@ class _MetricsRow extends StatelessWidget {
         return Wrap(
           spacing: 12,
           runSpacing: 12,
-          children: [
-            _MetricCard(
-              label: 'FPS DE ENTRADA',
-              value: captureMetrics?.running == true
-                  ? '${_formatFrameRate(captureMetrics!.framesPerSecond)} FPS'
-                  : frameRate == null
-                  ? '—'
-                  : '${_formatFrameRate(frameRate!)} FPS',
-            ),
-            _MetricCard(label: 'FPS DE SALIDA', value: '—'),
-            _MetricCard(
-              label: 'FOTOGRAMAS CAPTURADOS',
-              value: captureMetrics == null
-                  ? '—'
-                  : '${captureMetrics!.framesCaptured}',
-            ),
-          ].map((card) => SizedBox(width: cardWidth, child: card)).toList(),
+          children:
+              [
+                    _MetricCard(
+                      label: captureMetrics?.running == true
+                          ? 'FPS CAPTURADOS'
+                          : 'FPS DE ENTRADA',
+                      value: captureMetrics?.running == true
+                          ? '${_formatFrameRate(captureMetrics!.framesPerSecond)} FPS'
+                          : frameRate == null
+                          ? '—'
+                          : '${_formatFrameRate(frameRate!)} FPS',
+                    ),
+                    _MetricCard(label: 'FPS DE SALIDA', value: '—'),
+                    FpsTrendChart(points: captureTrendPoints),
+                  ]
+                  .map(
+                    (card) =>
+                        SizedBox(width: cardWidth, height: 112, child: card),
+                  )
+                  .toList(),
         );
       },
     );
@@ -1262,6 +1328,7 @@ class _MetricCard extends StatelessWidget {
         borderRadius: BorderRadius.circular(13),
       ),
       child: Column(
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(

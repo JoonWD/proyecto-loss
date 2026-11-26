@@ -6,6 +6,7 @@
 #include <windows.graphics.directx.direct3d11.interop.h>
 #include <wrl/client.h>
 #include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Foundation.Metadata.h>
 #include <winrt/Windows.Graphics.Capture.h>
 #include <winrt/Windows.Graphics.DirectX.h>
 #include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
@@ -20,6 +21,8 @@ namespace {
 namespace capture = winrt::Windows::Graphics::Capture;
 namespace directx = winrt::Windows::Graphics::DirectX;
 namespace direct3d = winrt::Windows::Graphics::DirectX::Direct3D11;
+
+constexpr auto kFrameRateWindow = std::chrono::milliseconds(500);
 
 Microsoft::WRL::ComPtr<IDXGIAdapter> FindAdapterForMonitor(HMONITOR monitor) {
   Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
@@ -79,13 +82,18 @@ direct3d::IDirect3DDevice CreateCaptureDevice(HMONITOR monitor) {
 }  // namespace
 
 struct WindowCaptureSession::State {
+  struct FrameSample {
+    winrt::Windows::Foundation::TimeSpan compositor_time;
+    std::chrono::steady_clock::time_point received_at;
+  };
+
   mutable std::mutex mutex;
   bool running = false;
   bool window_closed = false;
   unsigned long long frames_captured = 0;
   int width = 0;
   int height = 0;
-  std::deque<std::chrono::steady_clock::time_point> recent_frames;
+  std::deque<FrameSample> recent_frames;
 };
 
 WindowCaptureSession::WindowCaptureSession(HWND window)
@@ -117,13 +125,27 @@ WindowCaptureSession::WindowCaptureSession(HWND window)
   frame_pool_ = capture::Direct3D11CaptureFramePool::CreateFreeThreaded(
       device, directx::DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size);
   capture_session_ = frame_pool_.CreateCaptureSession(item_);
+  constexpr auto capture_session_runtime_class =
+      L"Windows.Graphics.Capture.GraphicsCaptureSession";
+  if (winrt::Windows::Foundation::Metadata::ApiInformation::
+          IsPropertyPresent(capture_session_runtime_class,
+                            L"IsCursorCaptureEnabled")) {
+    capture_session_.IsCursorCaptureEnabled(false);
+  }
+  if (winrt::Windows::Foundation::Metadata::ApiInformation::
+          IsPropertyPresent(capture_session_runtime_class,
+                            L"MinUpdateInterval")) {
+    capture_session_.MinUpdateInterval(
+        winrt::Windows::Foundation::TimeSpan::zero());
+  }
 
   const auto state = state_;
   frame_arrived_token_ = frame_pool_.FrameArrived(
       [state, device](const auto& sender, const auto&) {
         while (auto frame = sender.TryGetNextFrame()) {
           const auto content_size = frame.ContentSize();
-          const auto now = std::chrono::steady_clock::now();
+          const auto received_at = std::chrono::steady_clock::now();
+          const auto compositor_time = frame.SystemRelativeTime();
           bool size_changed = false;
           {
             std::lock_guard<std::mutex> lock(state->mutex);
@@ -132,10 +154,13 @@ WindowCaptureSession::WindowCaptureSession(HWND window)
             ++state->frames_captured;
             state->width = content_size.Width;
             state->height = content_size.Height;
-            state->recent_frames.push_back(now);
+            if (compositor_time.count() > 0) {
+              state->recent_frames.push_back(
+                  {compositor_time, received_at});
+            }
             while (!state->recent_frames.empty() &&
-                   now - state->recent_frames.front() >
-                       std::chrono::seconds(1)) {
+                   received_at - state->recent_frames.front().received_at >
+                       kFrameRateWindow) {
               state->recent_frames.pop_front();
             }
           }
@@ -192,21 +217,22 @@ WindowCaptureMetrics WindowCaptureSession::GetMetrics() const {
   std::lock_guard<std::mutex> lock(state_->mutex);
   const auto now = std::chrono::steady_clock::now();
   while (!state_->recent_frames.empty() &&
-         now - state_->recent_frames.front() > std::chrono::seconds(1)) {
+         now - state_->recent_frames.front().received_at >
+             kFrameRateWindow) {
     state_->recent_frames.pop_front();
   }
 
   double frames_per_second = 0;
   if (state_->recent_frames.size() > 1) {
     const auto sample_duration = std::chrono::duration<double>(
-        state_->recent_frames.back() - state_->recent_frames.front());
+        state_->recent_frames.back().compositor_time -
+        state_->recent_frames.front().compositor_time);
     if (sample_duration.count() > 0) {
       frames_per_second =
           static_cast<double>(state_->recent_frames.size() - 1) /
           sample_duration.count();
     }
   }
-
   return {
       state_->running,
       state_->window_closed,
