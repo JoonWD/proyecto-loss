@@ -68,8 +68,9 @@ cmake --build build\native-motion-tests --config Release
 ```
 
 La prueba copia su campo de salida a CPU únicamente para verificar los
-resultados. Para medir solo el despacho del shader (sin captura ni otros pases),
-añade `--benchmark` al ejecutar el programa.
+resultados. `--benchmark` mide por separado una copia D3D11 y ambos shaders
+sobre texturas sintéticas; no incluye la captura WGC ni el coste de presentar
+una salida. Añade ese argumento al ejecutar el programa.
 
 ## Otras plataformas
 

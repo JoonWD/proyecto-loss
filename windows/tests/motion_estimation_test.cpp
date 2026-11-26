@@ -3,10 +3,13 @@
 #include <windows.h>
 #include <wrl/client.h>
 
+#include <array>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <iterator>
 #include <random>
@@ -39,25 +42,54 @@ void Check(HRESULT result, const char* operation) {
   }
 }
 
-std::string ReadMotionShader(const std::string& source_path) {
+std::string ReadEmbeddedShader(const std::string& source_path,
+                               const std::string& shader_name) {
   std::ifstream source_file(source_path, std::ios::binary);
   if (!source_file) {
     throw std::runtime_error("Could not open " + source_path);
   }
   const std::string source(std::istreambuf_iterator<char>(source_file), {});
   const std::string marker =
-      "constexpr char kMotionEstimationShader[] = R\"(";
+      "constexpr char " + shader_name + "[] = R\"(";
   const auto shader_start = source.find(marker);
   if (shader_start == std::string::npos) {
-    throw std::runtime_error("Could not locate the embedded motion shader.");
+    throw std::runtime_error("Could not locate " + shader_name + ".");
   }
 
   const auto body_start = shader_start + marker.size();
   const auto body_end = source.find(")\";", body_start);
   if (body_end == std::string::npos) {
-    throw std::runtime_error("Could not locate the end of the motion shader.");
+    throw std::runtime_error("Could not locate the end of " + shader_name + ".");
   }
   return source.substr(body_start, body_end - body_start);
+}
+
+ComPtr<ID3D11ComputeShader> CompileShader(ID3D11Device* device,
+                                          const std::string& source,
+                                          const char* source_name) {
+  ComPtr<ID3DBlob> bytecode;
+  ComPtr<ID3DBlob> diagnostics;
+  const HRESULT compile_result = D3DCompile(
+      source.data(), source.size(), source_name, nullptr, nullptr, "main",
+      "cs_5_0",
+      D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
+      &bytecode, &diagnostics);
+  if (FAILED(compile_result)) {
+    const std::string details =
+        diagnostics
+            ? std::string(static_cast<const char*>(diagnostics->GetBufferPointer()),
+                          diagnostics->GetBufferSize())
+            : "No compiler diagnostics were returned.";
+    throw std::runtime_error(std::string("Shader compilation failed: ") +
+                             details);
+  }
+
+  ComPtr<ID3D11ComputeShader> shader;
+  Check(device->CreateComputeShader(bytecode->GetBufferPointer(),
+                                    bytecode->GetBufferSize(), nullptr,
+                                    &shader),
+        "Create compute shader");
+  return shader;
 }
 
 std::vector<Pixel> MakePattern(unsigned int width, unsigned int height,
@@ -160,8 +192,7 @@ ComPtr<ID3D11Texture2D> CreateFrameTexture(
 std::vector<MotionSample> RunEstimator(
     ID3D11Device* device, ID3D11DeviceContext* context,
     ID3D11ComputeShader* shader, unsigned int width, unsigned int height,
-    const std::vector<Pixel>& previous, const std::vector<Pixel>& current,
-    double* dispatch_time_ms = nullptr) {
+    const std::vector<Pixel>& previous, const std::vector<Pixel>& current) {
   const unsigned int field_width = (width + 15) / 16;
   const unsigned int field_height = (height + 15) / 16;
   auto previous_texture =
@@ -195,36 +226,13 @@ std::vector<MotionSample> RunEstimator(
                                           &field_view),
         "Create motion field view");
 
-  ComPtr<ID3D11Query> start_timestamp;
-  ComPtr<ID3D11Query> end_timestamp;
-  ComPtr<ID3D11Query> timestamp_disjoint;
-  if (dispatch_time_ms != nullptr) {
-    D3D11_QUERY_DESC timestamp_description{};
-    timestamp_description.Query = D3D11_QUERY_TIMESTAMP;
-    Check(device->CreateQuery(&timestamp_description, &start_timestamp),
-          "Create start timestamp query");
-    Check(device->CreateQuery(&timestamp_description, &end_timestamp),
-          "Create end timestamp query");
-    timestamp_description.Query = D3D11_QUERY_TIMESTAMP_DISJOINT;
-    Check(device->CreateQuery(&timestamp_description, &timestamp_disjoint),
-          "Create timestamp disjoint query");
-  }
-
   ID3D11ShaderResourceView* input_views[] = {previous_view.Get(),
                                               current_view.Get()};
   ID3D11UnorderedAccessView* output_views[] = {field_view.Get()};
   context->CSSetShader(shader, nullptr, 0);
   context->CSSetShaderResources(0, 2, input_views);
   context->CSSetUnorderedAccessViews(0, 1, output_views, nullptr);
-  if (dispatch_time_ms != nullptr) {
-    context->Begin(timestamp_disjoint.Get());
-    context->End(start_timestamp.Get());
-  }
   context->Dispatch((field_width + 7) / 8, (field_height + 7) / 8, 1);
-  if (dispatch_time_ms != nullptr) {
-    context->End(end_timestamp.Get());
-    context->End(timestamp_disjoint.Get());
-  }
 
   ID3D11ShaderResourceView* null_input_views[] = {nullptr, nullptr};
   ID3D11UnorderedAccessView* null_output_views[] = {nullptr};
@@ -255,35 +263,6 @@ std::vector<MotionSample> RunEstimator(
     }
   }
   context->Unmap(staging_texture.Get(), 0);
-
-  if (dispatch_time_ms != nullptr) {
-    UINT64 start_time = 0;
-    UINT64 end_time = 0;
-    D3D11_QUERY_DATA_TIMESTAMP_DISJOINT disjoint_data{};
-    const auto read_query = [context](ID3D11Query* query, void* data,
-                                      UINT data_size, const char* operation) {
-      HRESULT result;
-      do {
-        result = context->GetData(query, data, data_size, 0);
-        if (result == S_FALSE) {
-          Sleep(1);
-        }
-      } while (result == S_FALSE);
-      Check(result, operation);
-    };
-    read_query(start_timestamp.Get(), &start_time, sizeof(start_time),
-               "Read start timestamp");
-    read_query(end_timestamp.Get(), &end_time, sizeof(end_time),
-               "Read end timestamp");
-    read_query(timestamp_disjoint.Get(), &disjoint_data,
-               sizeof(disjoint_data), "Read timestamp frequency");
-    if (disjoint_data.Disjoint || disjoint_data.Frequency == 0) {
-      throw std::runtime_error("GPU timestamps are unavailable for this run.");
-    }
-    *dispatch_time_ms =
-        static_cast<double>(end_time - start_time) * 1000.0 /
-        static_cast<double>(disjoint_data.Frequency);
-  }
   return result;
 }
 
@@ -347,21 +326,184 @@ void RunCase(ID3D11Device* device, ID3D11DeviceContext* context,
   }
 }
 
-void RunBenchmarkCase(ID3D11Device* device, ID3D11DeviceContext* context,
-                      ID3D11ComputeShader* shader, unsigned int width,
-                      unsigned int height) {
-  const auto pixels = MakePattern(width, height, true);
-  std::vector<double> timings;
-  for (int iteration = 0; iteration < 3; ++iteration) {
-    double dispatch_time_ms = 0.0;
-    const auto field = RunEstimator(device, context, shader, width, height,
-                                    pixels, pixels, &dispatch_time_ms);
-    CheckFieldValues(field);
-    timings.push_back(dispatch_time_ms);
+template <typename T>
+T ReadQueryData(ID3D11DeviceContext* context, ID3D11Query* query,
+                const char* operation) {
+  T data{};
+  const auto deadline = std::chrono::steady_clock::now() +
+                        std::chrono::seconds(10);
+  HRESULT result;
+  do {
+    result = context->GetData(query, &data, static_cast<UINT>(sizeof(data)), 0);
+    if (result == S_FALSE) {
+      if (std::chrono::steady_clock::now() >= deadline) {
+        throw std::runtime_error(std::string("Timed out: ") + operation);
+      }
+      Sleep(1);
+    }
+  } while (result == S_FALSE);
+  Check(result, operation);
+  return data;
+}
+
+double MeasureGpuWork(ID3D11Device* device, ID3D11DeviceContext* context,
+                      const std::function<void()>& work) {
+  D3D11_QUERY_DESC query_description{};
+  query_description.Query = D3D11_QUERY_TIMESTAMP;
+  ComPtr<ID3D11Query> start_timestamp;
+  ComPtr<ID3D11Query> end_timestamp;
+  Check(device->CreateQuery(&query_description, &start_timestamp),
+        "Create start timestamp query");
+  Check(device->CreateQuery(&query_description, &end_timestamp),
+        "Create end timestamp query");
+  query_description.Query = D3D11_QUERY_TIMESTAMP_DISJOINT;
+  ComPtr<ID3D11Query> timestamp_disjoint;
+  Check(device->CreateQuery(&query_description, &timestamp_disjoint),
+        "Create timestamp disjoint query");
+
+  context->Begin(timestamp_disjoint.Get());
+  context->End(start_timestamp.Get());
+  work();
+  context->End(end_timestamp.Get());
+  context->End(timestamp_disjoint.Get());
+  context->Flush();
+
+  const auto start_time =
+      ReadQueryData<UINT64>(context, start_timestamp.Get(),
+                            "Read start timestamp");
+  const auto end_time =
+      ReadQueryData<UINT64>(context, end_timestamp.Get(), "Read end timestamp");
+  const auto disjoint_data =
+      ReadQueryData<D3D11_QUERY_DATA_TIMESTAMP_DISJOINT>(
+          context, timestamp_disjoint.Get(), "Read timestamp frequency");
+  if (disjoint_data.Disjoint || disjoint_data.Frequency == 0) {
+    throw std::runtime_error("GPU timestamps are unavailable for this run.");
   }
-  std::sort(timings.begin(), timings.end());
-  std::cout << "Motion shader " << width << "x" << height
-            << " median dispatch: " << timings[1] << " ms\n";
+  return static_cast<double>(end_time - start_time) * 1000.0 /
+         static_cast<double>(disjoint_data.Frequency);
+}
+
+ComPtr<ID3D11Texture2D> CreateOutputTexture(ID3D11Device* device,
+                                            unsigned int width,
+                                            unsigned int height,
+                                            DXGI_FORMAT format,
+                                            bool shader_resource) {
+  D3D11_TEXTURE2D_DESC description{};
+  description.Width = width;
+  description.Height = height;
+  description.MipLevels = 1;
+  description.ArraySize = 1;
+  description.Format = format;
+  description.SampleDesc.Count = 1;
+  description.Usage = D3D11_USAGE_DEFAULT;
+  description.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+  if (shader_resource) {
+    description.BindFlags |= D3D11_BIND_SHADER_RESOURCE;
+  }
+
+  ComPtr<ID3D11Texture2D> texture;
+  Check(device->CreateTexture2D(&description, nullptr, &texture),
+        "Create pipeline output texture");
+  return texture;
+}
+
+double Median(std::vector<double> values) {
+  std::sort(values.begin(), values.end());
+  return values[values.size() / 2];
+}
+
+void RunPipelineBenchmarkCase(ID3D11Device* device,
+                              ID3D11DeviceContext* context,
+                              ID3D11ComputeShader* difference_shader,
+                              ID3D11ComputeShader* motion_shader,
+                              unsigned int width, unsigned int height) {
+  const auto previous_pixels = MakePattern(width, height, true);
+  const auto current_pixels = Translate(previous_pixels, width, height, 2, -1);
+  std::array<ComPtr<ID3D11Texture2D>, 2> source_frames = {
+      CreateFrameTexture(device, width, height, previous_pixels),
+      CreateFrameTexture(device, width, height, current_pixels),
+  };
+  std::array<ComPtr<ID3D11Texture2D>, 2> processing_frames = {
+      CreateFrameTexture(device, width, height, previous_pixels),
+      CreateFrameTexture(device, width, height, current_pixels),
+  };
+  std::array<ComPtr<ID3D11ShaderResourceView>, 2> processing_views;
+  for (size_t index = 0; index < processing_frames.size(); ++index) {
+    Check(device->CreateShaderResourceView(processing_frames[index].Get(),
+                                           nullptr,
+                                           &processing_views[index]),
+          "Create pipeline input view");
+  }
+
+  auto difference_texture = CreateOutputTexture(
+      device, width, height, DXGI_FORMAT_R8G8B8A8_UNORM, false);
+  ComPtr<ID3D11UnorderedAccessView> difference_view;
+  Check(device->CreateUnorderedAccessView(difference_texture.Get(), nullptr,
+                                          &difference_view),
+        "Create difference output view");
+
+  const unsigned int field_width = (width + 15) / 16;
+  const unsigned int field_height = (height + 15) / 16;
+  auto motion_texture =
+      CreateOutputTexture(device, field_width, field_height,
+                          DXGI_FORMAT_R32G32B32A32_FLOAT, true);
+  ComPtr<ID3D11UnorderedAccessView> motion_view;
+  Check(device->CreateUnorderedAccessView(motion_texture.Get(), nullptr,
+                                          &motion_view),
+        "Create motion output view");
+
+  std::vector<double> copy_times;
+  std::vector<double> difference_times;
+  std::vector<double> motion_times;
+  for (int iteration = 0; iteration < 3; ++iteration) {
+    const size_t frame_index = static_cast<size_t>(iteration % 2);
+    copy_times.push_back(MeasureGpuWork(device, context, [&] {
+      context->CopyResource(processing_frames[frame_index].Get(),
+                            source_frames[frame_index].Get());
+    }));
+
+    difference_times.push_back(MeasureGpuWork(device, context, [&] {
+      ID3D11ShaderResourceView* input_views[] = {
+          processing_views[0].Get(), processing_views[1].Get(),
+      };
+      ID3D11UnorderedAccessView* output_views[] = {difference_view.Get()};
+      context->CSSetShader(difference_shader, nullptr, 0);
+      context->CSSetShaderResources(0, 2, input_views);
+      context->CSSetUnorderedAccessViews(0, 1, output_views, nullptr);
+      context->Dispatch((width + 7) / 8, (height + 7) / 8, 1);
+      ID3D11ShaderResourceView* null_input_views[] = {nullptr, nullptr};
+      ID3D11UnorderedAccessView* null_output_views[] = {nullptr};
+      context->CSSetShaderResources(0, 2, null_input_views);
+      context->CSSetUnorderedAccessViews(0, 1, null_output_views, nullptr);
+      context->CSSetShader(nullptr, nullptr, 0);
+    }));
+
+    motion_times.push_back(MeasureGpuWork(device, context, [&] {
+      ID3D11ShaderResourceView* input_views[] = {
+          processing_views[0].Get(), processing_views[1].Get(),
+      };
+      ID3D11UnorderedAccessView* output_views[] = {motion_view.Get()};
+      context->CSSetShader(motion_shader, nullptr, 0);
+      context->CSSetShaderResources(0, 2, input_views);
+      context->CSSetUnorderedAccessViews(0, 1, output_views, nullptr);
+      context->Dispatch((width + 127) / 128, (height + 127) / 128, 1);
+      ID3D11ShaderResourceView* null_input_views[] = {nullptr, nullptr};
+      ID3D11UnorderedAccessView* null_output_views[] = {nullptr};
+      context->CSSetShaderResources(0, 2, null_input_views);
+      context->CSSetUnorderedAccessViews(0, 1, null_output_views, nullptr);
+      context->CSSetShader(nullptr, nullptr, 0);
+    }));
+  }
+
+  const double copy_ms = Median(copy_times);
+  const double difference_ms = Median(difference_times);
+  const double motion_ms = Median(motion_times);
+  std::cout << "Pipeline " << width << "x" << height
+            << " GPU median: copy " << copy_ms << " ms, difference "
+            << difference_ms << " ms, motion " << motion_ms
+            << " ms, sum of medians "
+            << copy_ms + difference_ms + motion_ms
+            << " ms\n";
 }
 
 }  // namespace
@@ -375,22 +517,10 @@ int main(int argc, char** argv) {
   }
 
   try {
-    const auto shader_source = ReadMotionShader(argv[1]);
-    ComPtr<ID3DBlob> bytecode;
-    ComPtr<ID3DBlob> diagnostics;
-    const HRESULT compile_result = D3DCompile(
-        shader_source.data(), shader_source.size(), "motion_estimation.hlsl",
-        nullptr, nullptr, "main", "cs_5_0",
-        D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
-        &bytecode, &diagnostics);
-    if (FAILED(compile_result)) {
-      const std::string details =
-          diagnostics
-              ? std::string(static_cast<const char*>(diagnostics->GetBufferPointer()),
-                            diagnostics->GetBufferSize())
-              : "No compiler diagnostics were returned.";
-      throw std::runtime_error("Shader compilation failed: " + details);
-    }
+    const auto difference_source =
+        ReadEmbeddedShader(argv[1], "kTemporalDifferenceShader");
+    const auto motion_source =
+        ReadEmbeddedShader(argv[1], "kMotionEstimationShader");
 
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
@@ -406,25 +536,30 @@ int main(int argc, char** argv) {
     Check(adapter->GetDesc(&adapter_description), "Get GPU name");
     std::wcout << L"GPU: " << adapter_description.Description << L'\n';
 
-    ComPtr<ID3D11ComputeShader> shader;
-    Check(device->CreateComputeShader(bytecode->GetBufferPointer(),
-                                      bytecode->GetBufferSize(), nullptr,
-                                      &shader),
-          "Create motion shader");
+    const auto difference_shader =
+        CompileShader(device.Get(), difference_source, "temporal_difference.hlsl");
+    const auto motion_shader =
+        CompileShader(device.Get(), motion_source, "motion_estimation.hlsl");
 
-    RunCase(device.Get(), context.Get(), shader.Get(), 65, 49, 0, 0);
-    RunCase(device.Get(), context.Get(), shader.Get(), 65, 49, 4, -2);
-    RunCase(device.Get(), context.Get(), shader.Get(), 65, 49, -6, 6);
-    RunCase(device.Get(), context.Get(), shader.Get(), 65, 49, 7, -7);
-    RunCase(device.Get(), context.Get(), shader.Get(), 65, 49, 8, -8);
-    RunCase(device.Get(), context.Get(), shader.Get(), 65, 49, 0, 0, true);
-    RunCase(device.Get(), context.Get(), shader.Get(), 64, 48, 4, -2);
+    RunCase(device.Get(), context.Get(), motion_shader.Get(), 65, 49, 0, 0);
+    RunCase(device.Get(), context.Get(), motion_shader.Get(), 65, 49, 4, -2);
+    RunCase(device.Get(), context.Get(), motion_shader.Get(), 65, 49, -6, 6);
+    RunCase(device.Get(), context.Get(), motion_shader.Get(), 65, 49, 7, -7);
+    RunCase(device.Get(), context.Get(), motion_shader.Get(), 65, 49, 8, -8);
+    RunCase(device.Get(), context.Get(), motion_shader.Get(), 65, 49, 0, 0, true);
+    RunCase(device.Get(), context.Get(), motion_shader.Get(), 64, 48, 4, -2);
 
     std::cout << "Motion shader passed seven hardware-GPU cases.\n";
     if (argc == 3) {
-      RunBenchmarkCase(device.Get(), context.Get(), shader.Get(), 1280, 720);
-      RunBenchmarkCase(device.Get(), context.Get(), shader.Get(), 1920, 1080);
-      RunBenchmarkCase(device.Get(), context.Get(), shader.Get(), 3840, 2160);
+      RunPipelineBenchmarkCase(device.Get(), context.Get(),
+                               difference_shader.Get(), motion_shader.Get(),
+                               1280, 720);
+      RunPipelineBenchmarkCase(device.Get(), context.Get(),
+                               difference_shader.Get(), motion_shader.Get(),
+                               1920, 1080);
+      RunPipelineBenchmarkCase(device.Get(), context.Get(),
+                               difference_shader.Get(), motion_shader.Get(),
+                               3840, 2160);
     }
     return 0;
   } catch (const std::exception& error) {
