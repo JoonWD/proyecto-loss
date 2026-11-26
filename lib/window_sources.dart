@@ -132,6 +132,13 @@ class WindowCaptureMetrics {
     this.gpuMotionEstimates = 0,
     this.gpuFramePairReady = false,
     this.gpuMotionFieldReady = false,
+    this.gpuCopyMs = 0,
+    this.gpuDifferenceMs = 0,
+    this.gpuMotionMs = 0,
+    this.gpuTimingSamples = 0,
+    this.gpuTimingError,
+    this.captureCpuMs = 0,
+    this.captureCpuSamples = 0,
     this.gpuPipelineError,
   });
 
@@ -146,6 +153,13 @@ class WindowCaptureMetrics {
   final int gpuMotionEstimates;
   final bool gpuFramePairReady;
   final bool gpuMotionFieldReady;
+  final double gpuCopyMs;
+  final double gpuDifferenceMs;
+  final double gpuMotionMs;
+  final int gpuTimingSamples;
+  final String? gpuTimingError;
+  final double captureCpuMs;
+  final int captureCpuSamples;
   final String? gpuPipelineError;
 
   String get displayResolution =>
@@ -163,6 +177,13 @@ class WindowCaptureMetrics {
     final gpuMotionEstimates = map['gpuMotionEstimates'];
     final gpuFramePairReady = map['gpuFramePairReady'];
     final gpuMotionFieldReady = map['gpuMotionFieldReady'];
+    final gpuCopyMs = map['gpuCopyMs'];
+    final gpuDifferenceMs = map['gpuDifferenceMs'];
+    final gpuMotionMs = map['gpuMotionMs'];
+    final gpuTimingSamples = map['gpuTimingSamples'];
+    final gpuTimingError = map['gpuTimingError'];
+    final captureCpuMs = map['captureCpuMs'];
+    final captureCpuSamples = map['captureCpuSamples'];
     final gpuPipelineError = map['gpuPipelineError'];
 
     if (running is! bool ||
@@ -176,6 +197,13 @@ class WindowCaptureMetrics {
         (gpuMotionEstimates != null && gpuMotionEstimates is! int) ||
         (gpuFramePairReady != null && gpuFramePairReady is! bool) ||
         (gpuMotionFieldReady != null && gpuMotionFieldReady is! bool) ||
+        (gpuCopyMs != null && gpuCopyMs is! num) ||
+        (gpuDifferenceMs != null && gpuDifferenceMs is! num) ||
+        (gpuMotionMs != null && gpuMotionMs is! num) ||
+        (gpuTimingSamples != null && gpuTimingSamples is! int) ||
+        (gpuTimingError != null && gpuTimingError is! String) ||
+        (captureCpuMs != null && captureCpuMs is! num) ||
+        (captureCpuSamples != null && captureCpuSamples is! int) ||
         (gpuPipelineError != null && gpuPipelineError is! String)) {
       throw const FormatException(
         'Respuesta inválida al consultar la captura.',
@@ -184,6 +212,9 @@ class WindowCaptureMetrics {
 
     final parsedGpuPipelineError = gpuPipelineError is String
         ? gpuPipelineError
+        : null;
+    final parsedGpuTimingError = gpuTimingError is String
+        ? gpuTimingError
         : null;
     return WindowCaptureMetrics(
       running: running,
@@ -197,6 +228,15 @@ class WindowCaptureMetrics {
       gpuMotionEstimates: gpuMotionEstimates is int ? gpuMotionEstimates : 0,
       gpuFramePairReady: gpuFramePairReady is bool && gpuFramePairReady,
       gpuMotionFieldReady: gpuMotionFieldReady is bool && gpuMotionFieldReady,
+      gpuCopyMs: gpuCopyMs is num ? gpuCopyMs.toDouble() : 0,
+      gpuDifferenceMs: gpuDifferenceMs is num
+          ? gpuDifferenceMs.toDouble()
+          : 0,
+      gpuMotionMs: gpuMotionMs is num ? gpuMotionMs.toDouble() : 0,
+      gpuTimingSamples: gpuTimingSamples is int ? gpuTimingSamples : 0,
+      gpuTimingError: parsedGpuTimingError,
+      captureCpuMs: captureCpuMs is num ? captureCpuMs.toDouble() : 0,
+      captureCpuSamples: captureCpuSamples is int ? captureCpuSamples : 0,
       gpuPipelineError: parsedGpuPipelineError,
     );
   }

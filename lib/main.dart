@@ -1204,7 +1204,39 @@ class _WindowSourceCard extends StatelessWidget {
               '${captureMetrics!.gpuMotionFieldReady ? ' · campo listo' : ''}',
               style: const TextStyle(color: _mutedText, fontSize: 10),
             ),
+            const SizedBox(height: 6),
+            if (captureMetrics!.gpuTimingSamples > 0)
+              Text(
+                'GPU (última muestra): copia '
+                '${captureMetrics!.gpuCopyMs.toStringAsFixed(2)} ms · '
+                'diferencia '
+                '${captureMetrics!.gpuDifferenceMs.toStringAsFixed(2)} ms · '
+                'movimiento '
+                '${captureMetrics!.gpuMotionMs.toStringAsFixed(2)} ms',
+                style: const TextStyle(color: _mutedText, fontSize: 10),
+              )
+            else if (captureMetrics!.gpuTimingError == null)
+              const Text(
+                'Midiendo los tiempos reales de GPU…',
+                style: TextStyle(color: _mutedText, fontSize: 10),
+              ),
+            if (captureMetrics!.captureCpuSamples > 0) ...[
+              const SizedBox(height: 6),
+              Text(
+                'CPU (último callback por fotograma): '
+                '${captureMetrics!.captureCpuMs.toStringAsFixed(2)} ms',
+                style: const TextStyle(color: _mutedText, fontSize: 10),
+              ),
+            ],
           ],
+          if (captureMetrics?.gpuTimingError case final gpuTimingError?)
+            if (gpuTimingError.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              Text(
+                gpuTimingError,
+                style: const TextStyle(color: Color(0xFFFFC979), fontSize: 10),
+              ),
+            ],
           if (captureMetrics?.gpuPipelineError case final gpuPipelineError?)
             if (gpuPipelineError.isNotEmpty) ...[
               const SizedBox(height: 8),

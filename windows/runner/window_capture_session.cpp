@@ -170,6 +170,120 @@ struct CaptureDevice {
   Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
 };
 
+struct GpuTimingQueries {
+  Microsoft::WRL::ComPtr<ID3D11Query> disjoint;
+  Microsoft::WRL::ComPtr<ID3D11Query> copy_start;
+  Microsoft::WRL::ComPtr<ID3D11Query> copy_end;
+  Microsoft::WRL::ComPtr<ID3D11Query> difference_start;
+  Microsoft::WRL::ComPtr<ID3D11Query> difference_end;
+  Microsoft::WRL::ComPtr<ID3D11Query> motion_start;
+  Microsoft::WRL::ComPtr<ID3D11Query> motion_end;
+  bool enabled = false;
+  bool pending = false;
+};
+
+struct GpuTimingMetrics {
+  double copy_ms = 0;
+  double difference_ms = 0;
+  double motion_ms = 0;
+  unsigned long long samples = 0;
+};
+
+bool CreateGpuTimingQueries(ID3D11Device* device, GpuTimingQueries& queries) {
+  D3D11_QUERY_DESC description{};
+  description.Query = D3D11_QUERY_TIMESTAMP_DISJOINT;
+  HRESULT result = device->CreateQuery(&description, &queries.disjoint);
+  description.Query = D3D11_QUERY_TIMESTAMP;
+  if (SUCCEEDED(result)) {
+    result = device->CreateQuery(&description, &queries.copy_start);
+  }
+  if (SUCCEEDED(result)) {
+    result = device->CreateQuery(&description, &queries.copy_end);
+  }
+  if (SUCCEEDED(result)) {
+    result = device->CreateQuery(&description, &queries.difference_start);
+  }
+  if (SUCCEEDED(result)) {
+    result = device->CreateQuery(&description, &queries.difference_end);
+  }
+  if (SUCCEEDED(result)) {
+    result = device->CreateQuery(&description, &queries.motion_start);
+  }
+  if (SUCCEEDED(result)) {
+    result = device->CreateQuery(&description, &queries.motion_end);
+  }
+  queries.enabled = SUCCEEDED(result);
+  return queries.enabled;
+}
+
+template <typename T>
+HRESULT ReadGpuQuery(ID3D11DeviceContext* context, ID3D11Query* query,
+                     T* result) {
+  return context->GetData(query, result, sizeof(T),
+                          D3D11_ASYNC_GETDATA_DONOTFLUSH);
+}
+
+void TryCollectGpuTimingSample(ID3D11DeviceContext* context,
+                               GpuTimingQueries& queries,
+                               GpuTimingMetrics& metrics,
+                               std::string& timing_error) {
+  if (!queries.enabled || !queries.pending) {
+    return;
+  }
+
+  D3D11_QUERY_DATA_TIMESTAMP_DISJOINT disjoint{};
+  HRESULT result = ReadGpuQuery(context, queries.disjoint.Get(), &disjoint);
+  if (result == S_FALSE) {
+    return;
+  }
+  if (FAILED(result)) {
+    queries.enabled = false;
+    queries.pending = false;
+    timing_error = "No se pudieron consultar los tiempos de GPU.";
+    return;
+  }
+
+  UINT64 timestamps[6]{};
+  ID3D11Query* timestamp_queries[] = {
+      queries.copy_start.Get(),       queries.copy_end.Get(),
+      queries.difference_start.Get(), queries.difference_end.Get(),
+      queries.motion_start.Get(),     queries.motion_end.Get(),
+  };
+  for (size_t index = 0; index < 6; ++index) {
+    result = ReadGpuQuery(context, timestamp_queries[index],
+                          &timestamps[index]);
+    if (result == S_FALSE) {
+      return;
+    }
+    if (FAILED(result)) {
+      queries.enabled = false;
+      queries.pending = false;
+      timing_error = "No se pudieron consultar los tiempos de GPU.";
+      return;
+    }
+  }
+
+  queries.pending = false;
+  if (disjoint.Disjoint || disjoint.Frequency == 0 ||
+      timestamps[1] < timestamps[0] || timestamps[3] < timestamps[2] ||
+      timestamps[5] < timestamps[4]) {
+    return;
+  }
+
+  const double milliseconds_per_tick =
+      1000.0 / static_cast<double>(disjoint.Frequency);
+  metrics.copy_ms =
+      static_cast<double>(timestamps[1] - timestamps[0]) *
+      milliseconds_per_tick;
+  metrics.difference_ms =
+      static_cast<double>(timestamps[3] - timestamps[2]) *
+      milliseconds_per_tick;
+  metrics.motion_ms =
+      static_cast<double>(timestamps[5] - timestamps[4]) *
+      milliseconds_per_tick;
+  ++metrics.samples;
+}
+
 Microsoft::WRL::ComPtr<IDXGIAdapter> FindAdapterForMonitor(HMONITOR monitor) {
   Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
   winrt::check_hresult(CreateDXGIFactory1(IID_PPV_ARGS(&factory)));
@@ -251,6 +365,11 @@ struct WindowCaptureSession::State {
   unsigned long long gpu_motion_estimates = 0;
   unsigned int gpu_frames_ready = 0;
   bool gpu_motion_field_ready = false;
+  GpuTimingQueries gpu_timing_queries;
+  GpuTimingMetrics gpu_timing_metrics;
+  std::string gpu_timing_error;
+  double capture_cpu_ms = 0;
+  unsigned long long capture_cpu_samples = 0;
   int width = 0;
   int height = 0;
   int gpu_resource_width = 0;
@@ -291,6 +410,11 @@ WindowCaptureSession::WindowCaptureSession(HWND window)
   auto device = capture_device.winrt_device;
   state_->d3d_device = capture_device.d3d_device;
   state_->context = capture_device.context;
+  if (!CreateGpuTimingQueries(state_->d3d_device.Get(),
+                              state_->gpu_timing_queries)) {
+    state_->gpu_timing_error =
+        "Este dispositivo no permite consultar tiempos de GPU.";
+  }
 
   Microsoft::WRL::ComPtr<ID3DBlob> shader_bytecode;
   HRESULT shader_result = D3DCompile(
@@ -356,7 +480,12 @@ WindowCaptureSession::WindowCaptureSession(HWND window)
   const auto state = state_;
   frame_arrived_token_ = frame_pool_.FrameArrived(
       [state, device](const auto& sender, const auto&) {
-        while (auto frame = sender.TryGetNextFrame()) {
+        while (true) {
+          const auto callback_started_at = std::chrono::steady_clock::now();
+          auto frame = sender.TryGetNextFrame();
+          if (!frame) {
+            break;
+          }
           const auto content_size = frame.ContentSize();
           const auto received_at = std::chrono::steady_clock::now();
           const auto compositor_time = frame.SystemRelativeTime();
@@ -366,6 +495,9 @@ WindowCaptureSession::WindowCaptureSession(HWND window)
             if (!state->running) {
               break;
             }
+            TryCollectGpuTimingSample(
+                state->context.Get(), state->gpu_timing_queries,
+                state->gpu_timing_metrics, state->gpu_timing_error);
             size_changed = state->width != content_size.Width ||
                            state->height != content_size.Height;
             ++state->frames_captured;
@@ -545,9 +677,27 @@ WindowCaptureSession::WindowCaptureSession(HWND window)
             if (state->gpu_frame_textures[0] &&
                 state->gpu_frame_textures[1]) {
               const auto write_index = state->next_gpu_texture_index;
+              const bool measure_gpu_work =
+                  state->gpu_timing_queries.enabled &&
+                  !state->gpu_timing_queries.pending &&
+                  state->gpu_frames_ready >= 1 &&
+                  state->temporal_difference_shader &&
+                  state->motion_estimation_shader &&
+                  state->gpu_frame_views[0] && state->gpu_frame_views[1] &&
+                  state->difference_view && state->motion_field_uav;
+              if (measure_gpu_work) {
+                state->context->Begin(
+                    state->gpu_timing_queries.disjoint.Get());
+                state->context->End(
+                    state->gpu_timing_queries.copy_start.Get());
+              }
               state->context->CopyResource(
                   state->gpu_frame_textures[write_index].Get(),
                   source_texture.Get());
+              if (measure_gpu_work) {
+                state->context->End(
+                    state->gpu_timing_queries.copy_end.Get());
+              }
               state->next_gpu_texture_index = 1 - write_index;
               state->gpu_frames_ready =
                   std::min(state->gpu_frames_ready + 1, 2u);
@@ -570,9 +720,17 @@ WindowCaptureSession::WindowCaptureSession(HWND window)
                 state->context->CSSetShaderResources(0, 2, input_views);
                 state->context->CSSetUnorderedAccessViews(
                     0, 1, output_views, nullptr);
+                if (measure_gpu_work) {
+                  state->context->End(
+                      state->gpu_timing_queries.difference_start.Get());
+                }
                 state->context->Dispatch(
                     (processing_description.Width + 7) / 8,
                     (processing_description.Height + 7) / 8, 1);
+                if (measure_gpu_work) {
+                  state->context->End(
+                      state->gpu_timing_queries.difference_end.Get());
+                }
                 ID3D11ShaderResourceView* null_input_views[] = {
                     nullptr, nullptr,
                 };
@@ -600,9 +758,17 @@ WindowCaptureSession::WindowCaptureSession(HWND window)
                 state->context->CSSetShaderResources(0, 2, input_views);
                 state->context->CSSetUnorderedAccessViews(
                     0, 1, output_views, nullptr);
+                if (measure_gpu_work) {
+                  state->context->End(
+                      state->gpu_timing_queries.motion_start.Get());
+                }
                 state->context->Dispatch(
                     (processing_description.Width + 127) / 128,
                     (processing_description.Height + 127) / 128, 1);
+                if (measure_gpu_work) {
+                  state->context->End(
+                      state->gpu_timing_queries.motion_end.Get());
+                }
                 ID3D11ShaderResourceView* null_input_views[] = {
                     nullptr, nullptr,
                 };
@@ -618,7 +784,18 @@ WindowCaptureSession::WindowCaptureSession(HWND window)
               if (difference_dispatched && motion_dispatched) {
                 state->gpu_pipeline_error.clear();
               }
+              if (measure_gpu_work && difference_dispatched &&
+                  motion_dispatched) {
+                state->context->End(
+                    state->gpu_timing_queries.disjoint.Get());
+                state->gpu_timing_queries.pending = true;
+              }
             }
+            state->capture_cpu_ms =
+                std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - callback_started_at)
+                    .count();
+            ++state->capture_cpu_samples;
           } catch (const winrt::hresult_error&) {
             std::lock_guard<std::mutex> lock(state->mutex);
             state->gpu_pipeline_error =
@@ -719,6 +896,13 @@ WindowCaptureMetrics WindowCaptureSession::GetMetrics() const {
       state_->gpu_motion_estimates,
       state_->gpu_frames_ready >= 2,
       state_->gpu_motion_field_ready,
+      state_->gpu_timing_metrics.copy_ms,
+      state_->gpu_timing_metrics.difference_ms,
+      state_->gpu_timing_metrics.motion_ms,
+      state_->gpu_timing_metrics.samples,
+      state_->gpu_timing_error,
+      state_->capture_cpu_ms,
+      state_->capture_cpu_samples,
       state_->gpu_pipeline_error,
   };
 }

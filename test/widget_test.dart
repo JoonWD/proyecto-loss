@@ -249,6 +249,12 @@ void main() {
               gpuMotionEstimates: 69,
               gpuFramePairReady: true,
               gpuMotionFieldReady: true,
+              gpuCopyMs: 0.12,
+              gpuDifferenceMs: 0.21,
+              gpuMotionMs: 1.34,
+              gpuTimingSamples: 64,
+              captureCpuMs: 1.56,
+              captureCpuSamples: 64,
             );
           },
           stopWindowCapture: () async {},
@@ -282,6 +288,17 @@ void main() {
       find.text('Estimaciones de movimiento GPU: 69 · campo listo'),
       findsOneWidget,
     );
+    expect(
+      find.text(
+        'GPU (última muestra): copia 0.12 ms · diferencia 0.21 ms · '
+        'movimiento 1.34 ms',
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.text('CPU (último callback por fotograma): 1.56 ms'),
+      findsOneWidget,
+    );
     expect(find.textContaining('fotogramas recibidos'), findsNothing);
     expect(find.text('144 FPS'), findsOneWidget);
     expect(find.text('Detener captura'), findsOneWidget);
@@ -305,6 +322,13 @@ void main() {
       'gpuMotionEstimates': 1,
       'gpuFramePairReady': true,
       'gpuMotionFieldReady': true,
+      'gpuCopyMs': 0.12,
+      'gpuDifferenceMs': 0.21,
+      'gpuMotionMs': 1.34,
+      'gpuTimingSamples': 64,
+      'gpuTimingError': null,
+      'captureCpuMs': 1.56,
+      'captureCpuSamples': 64,
       'gpuPipelineError': null,
     });
 
@@ -313,6 +337,13 @@ void main() {
     expect(metrics.gpuMotionEstimates, 1);
     expect(metrics.gpuFramePairReady, isTrue);
     expect(metrics.gpuMotionFieldReady, isTrue);
+    expect(metrics.gpuCopyMs, 0.12);
+    expect(metrics.gpuDifferenceMs, 0.21);
+    expect(metrics.gpuMotionMs, 1.34);
+    expect(metrics.gpuTimingSamples, 64);
+    expect(metrics.gpuTimingError, isNull);
+    expect(metrics.captureCpuMs, 1.56);
+    expect(metrics.captureCpuSamples, 64);
     expect(metrics.gpuPipelineError, isNull);
   });
 

@@ -23,6 +23,13 @@ struct WindowCaptureMetrics {
   unsigned long long gpu_motion_estimates;
   bool gpu_frame_pair_ready;
   bool gpu_motion_field_ready;
+  double gpu_copy_ms;
+  double gpu_difference_ms;
+  double gpu_motion_ms;
+  unsigned long long gpu_timing_samples;
+  std::string gpu_timing_error;
+  double capture_cpu_ms;
+  unsigned long long capture_cpu_samples;
   std::string gpu_pipeline_error;
 };
 

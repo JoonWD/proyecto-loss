@@ -172,6 +172,24 @@ flutter::EncodableMap ToEncodableMap(const WindowCaptureMetrics& metrics) {
       flutter::EncodableValue(metrics.gpu_frame_pair_ready);
   result[flutter::EncodableValue("gpuMotionFieldReady")] =
       flutter::EncodableValue(metrics.gpu_motion_field_ready);
+  result[flutter::EncodableValue("gpuCopyMs")] =
+      flutter::EncodableValue(metrics.gpu_copy_ms);
+  result[flutter::EncodableValue("gpuDifferenceMs")] =
+      flutter::EncodableValue(metrics.gpu_difference_ms);
+  result[flutter::EncodableValue("gpuMotionMs")] =
+      flutter::EncodableValue(metrics.gpu_motion_ms);
+  result[flutter::EncodableValue("gpuTimingSamples")] =
+      flutter::EncodableValue(
+          static_cast<int64_t>(metrics.gpu_timing_samples));
+  result[flutter::EncodableValue("gpuTimingError")] =
+      metrics.gpu_timing_error.empty()
+          ? flutter::EncodableValue()
+          : flutter::EncodableValue(metrics.gpu_timing_error);
+  result[flutter::EncodableValue("captureCpuMs")] =
+      flutter::EncodableValue(metrics.capture_cpu_ms);
+  result[flutter::EncodableValue("captureCpuSamples")] =
+      flutter::EncodableValue(
+          static_cast<int64_t>(metrics.capture_cpu_samples));
   result[flutter::EncodableValue("gpuPipelineError")] =
       metrics.gpu_pipeline_error.empty()
           ? flutter::EncodableValue()

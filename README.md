@@ -72,6 +72,17 @@ resultados. `--benchmark` mide por separado una copia D3D11 y ambos shaders
 sobre texturas sintéticas; no incluye la captura WGC ni el coste de presentar
 una salida. Añade ese argumento al ejecutar el programa.
 
+Durante una captura real, la aplicación también muestra la última medición de
+GPU de `CopyResource` y de los pases de diferencia y movimiento. Usa marcas de
+tiempo D3D11 sin espera activa ni lectura de píxeles a CPU; las consultas que
+aún no están listas se recogen en un fotograma posterior. Son tiempos de GPU
+del trabajo enviado por la captura, no el tiempo de CPU ni el coste de presentar
+una imagen. También se muestra el tiempo de CPU por fotograma desde que WGC
+entrega el frame hasta que se encolan las operaciones; incluye la preparación
+de recursos si hace falta, pero no el tiempo de ejecución de GPU. Compáralos
+con el benchmark sintético para observar el impacto de los fotogramas reales,
+sin interpretarlos como FPS generados.
+
 ## Otras plataformas
 
 El proyecto tiene carpetas iniciales para macOS y Android. Para compilar para
