@@ -246,7 +246,9 @@ void main() {
               height: 1440,
               gpuFramesQueued: 72,
               gpuComparisons: 70,
+              gpuMotionEstimates: 69,
               gpuFramePairReady: true,
+              gpuMotionFieldReady: true,
             );
           },
           stopWindowCapture: () async {},
@@ -276,6 +278,10 @@ void main() {
       findsOneWidget,
     );
     expect(find.text('Comparaciones temporales GPU: 70'), findsOneWidget);
+    expect(
+      find.text('Estimaciones de movimiento GPU: 69 · campo listo'),
+      findsOneWidget,
+    );
     expect(find.textContaining('fotogramas recibidos'), findsNothing);
     expect(find.text('144 FPS'), findsOneWidget);
     expect(find.text('Detener captura'), findsOneWidget);
@@ -296,13 +302,17 @@ void main() {
       'height': 1080,
       'gpuFramesQueued': 3,
       'gpuComparisons': 2,
+      'gpuMotionEstimates': 1,
       'gpuFramePairReady': true,
+      'gpuMotionFieldReady': true,
       'gpuPipelineError': null,
     });
 
     expect(metrics.gpuFramesQueued, 3);
     expect(metrics.gpuComparisons, 2);
+    expect(metrics.gpuMotionEstimates, 1);
     expect(metrics.gpuFramePairReady, isTrue);
+    expect(metrics.gpuMotionFieldReady, isTrue);
     expect(metrics.gpuPipelineError, isNull);
   });
 

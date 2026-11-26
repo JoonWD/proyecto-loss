@@ -1197,6 +1197,13 @@ class _WindowSourceCard extends StatelessWidget {
               '${captureMetrics!.gpuComparisons}',
               style: const TextStyle(color: _mutedText, fontSize: 10),
             ),
+            const SizedBox(height: 6),
+            Text(
+              'Estimaciones de movimiento GPU: '
+              '${captureMetrics!.gpuMotionEstimates}'
+              '${captureMetrics!.gpuMotionFieldReady ? ' · campo listo' : ''}',
+              style: const TextStyle(color: _mutedText, fontSize: 10),
+            ),
           ],
           if (captureMetrics?.gpuPipelineError case final gpuPipelineError?)
             if (gpuPipelineError.isNotEmpty) ...[

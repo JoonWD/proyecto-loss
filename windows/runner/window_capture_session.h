@@ -20,7 +20,9 @@ struct WindowCaptureMetrics {
   int height;
   unsigned long long gpu_frames_queued;
   unsigned long long gpu_comparisons;
+  unsigned long long gpu_motion_estimates;
   bool gpu_frame_pair_ready;
+  bool gpu_motion_field_ready;
   std::string gpu_pipeline_error;
 };
 

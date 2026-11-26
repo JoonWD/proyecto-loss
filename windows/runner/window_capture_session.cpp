@@ -50,6 +50,120 @@ void main(uint3 thread_id : SV_DispatchThreadID) {
 }
 )";
 
+constexpr char kMotionEstimationShader[] = R"(
+Texture2D<float4> PreviousFrame : register(t0);
+Texture2D<float4> CurrentFrame : register(t1);
+RWTexture2D<float4> MotionField : register(u0);
+
+float Luminance(float3 color) {
+  return dot(color, float3(0.299, 0.587, 0.114));
+}
+
+float BlockSad(uint2 origin, int2 displacement, uint width, uint height,
+               float4 current_luminance, uint4 valid_samples,
+               uint sample_count) {
+  float sad = 0.0;
+  const int2 upper_bound = int2((int)width - 1, (int)height - 1);
+
+  [unroll]
+  for (uint sample = 0; sample < 4; ++sample) {
+    if (valid_samples[sample] == 0) {
+      continue;
+    }
+
+    const int2 sample_offset =
+        int2((sample & 1) == 0 ? 4 : 12, (sample & 2) == 0 ? 4 : 12);
+    const int2 current_coordinate = int2(origin) + sample_offset;
+    const int2 previous_coordinate =
+        clamp(current_coordinate - displacement, int2(0, 0), upper_bound);
+    const float previous_luma =
+        Luminance(PreviousFrame.Load(int3(previous_coordinate, 0)).rgb);
+    sad += abs(current_luminance[sample] - previous_luma);
+  }
+
+  return sample_count == 0 ? 1.0 : sad / sample_count;
+}
+
+[numthreads(8, 8, 1)]
+void main(uint3 thread_id : SV_DispatchThreadID) {
+  uint width;
+  uint height;
+  CurrentFrame.GetDimensions(width, height);
+  uint field_width;
+  uint field_height;
+  MotionField.GetDimensions(field_width, field_height);
+  if (thread_id.x >= field_width || thread_id.y >= field_height) {
+    return;
+  }
+
+  const uint2 block_origin = thread_id.xy * 16;
+  float4 current_luminance = 0.0;
+  uint4 valid_samples = 0;
+  uint sample_count = 0;
+  const int2 sample_0 = int2(block_origin) + int2(4, 4);
+  if (sample_0.x < (int)width && sample_0.y < (int)height) {
+    current_luminance.x =
+        Luminance(CurrentFrame.Load(int3(sample_0, 0)).rgb);
+    valid_samples.x = 1;
+    ++sample_count;
+  }
+  const int2 sample_1 = int2(block_origin) + int2(12, 4);
+  if (sample_1.x < (int)width && sample_1.y < (int)height) {
+    current_luminance.y =
+        Luminance(CurrentFrame.Load(int3(sample_1, 0)).rgb);
+    valid_samples.y = 1;
+    ++sample_count;
+  }
+  const int2 sample_2 = int2(block_origin) + int2(4, 12);
+  if (sample_2.x < (int)width && sample_2.y < (int)height) {
+    current_luminance.z =
+        Luminance(CurrentFrame.Load(int3(sample_2, 0)).rgb);
+    valid_samples.z = 1;
+    ++sample_count;
+  }
+  const int2 sample_3 = int2(block_origin) + int2(12, 12);
+  if (sample_3.x < (int)width && sample_3.y < (int)height) {
+    current_luminance.w =
+        Luminance(CurrentFrame.Load(int3(sample_3, 0)).rgb);
+    valid_samples.w = 1;
+    ++sample_count;
+  }
+
+  float best_cost = 1.0e6;
+  float second_best_cost = 1.0e6;
+  int2 best_displacement = int2(0, 0);
+
+  [loop]
+  for (int y = -8; y <= 8; ++y) {
+    [loop]
+    for (int x = -8; x <= 8; ++x) {
+      const int2 displacement = int2(x, y);
+      const float cost =
+          BlockSad(block_origin, displacement, width, height,
+                   current_luminance, valid_samples, sample_count);
+      const int displacement_magnitude = abs(x) + abs(y);
+      const int best_magnitude =
+          abs(best_displacement.x) + abs(best_displacement.y);
+      if (cost < best_cost - 1.0e-6 ||
+          (abs(cost - best_cost) <= 1.0e-6 &&
+           displacement_magnitude < best_magnitude)) {
+        second_best_cost = min(second_best_cost, best_cost);
+        best_cost = cost;
+        best_displacement = displacement;
+      } else if (cost < second_best_cost) {
+        second_best_cost = min(second_best_cost, cost);
+      }
+    }
+  }
+
+  const float confidence =
+      saturate((second_best_cost - best_cost) / max(second_best_cost, 1.0e-5));
+  // The displacement maps a point in the previous frame to the current frame.
+  MotionField[thread_id.xy] =
+      float4(float2(best_displacement), confidence, best_cost);
+}
+)";
+
 struct CaptureDevice {
   direct3d::IDirect3DDevice winrt_device{nullptr};
   Microsoft::WRL::ComPtr<ID3D11Device> d3d_device;
@@ -134,7 +248,9 @@ struct WindowCaptureSession::State {
   unsigned long long frames_captured = 0;
   unsigned long long gpu_frames_queued = 0;
   unsigned long long gpu_comparisons = 0;
+  unsigned long long gpu_motion_estimates = 0;
   unsigned int gpu_frames_ready = 0;
+  bool gpu_motion_field_ready = false;
   int width = 0;
   int height = 0;
   int gpu_resource_width = 0;
@@ -151,6 +267,10 @@ struct WindowCaptureSession::State {
   Microsoft::WRL::ComPtr<ID3D11Texture2D> difference_texture;
   Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> difference_view;
   Microsoft::WRL::ComPtr<ID3D11ComputeShader> temporal_difference_shader;
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> motion_field_texture;
+  Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> motion_field_view;
+  Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> motion_field_uav;
+  Microsoft::WRL::ComPtr<ID3D11ComputeShader> motion_estimation_shader;
   std::deque<FrameSample> recent_frames;
 };
 
@@ -186,6 +306,23 @@ WindowCaptureSession::WindowCaptureSession(HWND window)
   if (FAILED(shader_result)) {
     state_->gpu_pipeline_error =
         "No se pudo preparar el shader de comparación temporal en GPU.";
+  }
+
+  Microsoft::WRL::ComPtr<ID3DBlob> motion_shader_bytecode;
+  HRESULT motion_shader_result = D3DCompile(
+      kMotionEstimationShader, sizeof(kMotionEstimationShader) - 1,
+      "motion_estimation.hlsl", nullptr, nullptr, "main", "cs_5_0",
+      D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
+      &motion_shader_bytecode, nullptr);
+  if (SUCCEEDED(motion_shader_result)) {
+    motion_shader_result = state_->d3d_device->CreateComputeShader(
+        motion_shader_bytecode->GetBufferPointer(),
+        motion_shader_bytecode->GetBufferSize(), nullptr,
+        &state_->motion_estimation_shader);
+  }
+  if (FAILED(motion_shader_result)) {
+    state_->gpu_pipeline_error =
+        "No se pudo preparar el shader de estimación de movimiento en GPU.";
   }
 
   auto interop = winrt::get_activation_factory<capture::GraphicsCaptureItem,
@@ -293,11 +430,15 @@ WindowCaptureSession::WindowCaptureSession(HWND window)
                   static_cast<int>(processing_description.Height);
               state->gpu_resource_format = processing_description.Format;
               state->gpu_frames_ready = 0;
+              state->gpu_motion_field_ready = false;
               state->next_gpu_texture_index = 0;
               state->gpu_frame_textures = {};
               state->gpu_frame_views = {};
               state->difference_texture.Reset();
               state->difference_view.Reset();
+              state->motion_field_texture.Reset();
+              state->motion_field_view.Reset();
+              state->motion_field_uav.Reset();
               HRESULT create_result = state->d3d_device->CreateTexture2D(
                   &processing_description, nullptr,
                   &state->gpu_frame_textures[0]);
@@ -307,13 +448,15 @@ WindowCaptureSession::WindowCaptureSession(HWND window)
                     &state->gpu_frame_textures[1]);
               }
               if (SUCCEEDED(create_result) &&
-                  state->temporal_difference_shader) {
+                  (state->temporal_difference_shader ||
+                   state->motion_estimation_shader)) {
                 create_result = state->d3d_device->CreateShaderResourceView(
                     state->gpu_frame_textures[0].Get(), nullptr,
                     &state->gpu_frame_views[0]);
               }
               if (SUCCEEDED(create_result) &&
-                  state->temporal_difference_shader) {
+                  (state->temporal_difference_shader ||
+                   state->motion_estimation_shader)) {
                 create_result = state->d3d_device->CreateShaderResourceView(
                     state->gpu_frame_textures[1].Get(), nullptr,
                     &state->gpu_frame_views[1]);
@@ -342,18 +485,60 @@ WindowCaptureSession::WindowCaptureSession(HWND window)
                     state->difference_texture.Get(), nullptr,
                     &state->difference_view);
               }
+              if (SUCCEEDED(create_result) &&
+                  state->motion_estimation_shader) {
+                D3D11_TEXTURE2D_DESC motion_field_description{};
+                motion_field_description.Width =
+                    (processing_description.Width + 15) / 16;
+                motion_field_description.Height =
+                    (processing_description.Height + 15) / 16;
+                motion_field_description.MipLevels = 1;
+                motion_field_description.ArraySize = 1;
+                motion_field_description.Format =
+                    DXGI_FORMAT_R32G32B32A32_FLOAT;
+                motion_field_description.SampleDesc.Count = 1;
+                motion_field_description.Usage = D3D11_USAGE_DEFAULT;
+                motion_field_description.BindFlags =
+                    D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+                create_result = state->d3d_device->CreateTexture2D(
+                    &motion_field_description, nullptr,
+                    &state->motion_field_texture);
+              }
+              if (SUCCEEDED(create_result) &&
+                  state->motion_estimation_shader) {
+                create_result = state->d3d_device->CreateShaderResourceView(
+                    state->motion_field_texture.Get(), nullptr,
+                    &state->motion_field_view);
+              }
+              if (SUCCEEDED(create_result) &&
+                  state->motion_estimation_shader) {
+                create_result = state->d3d_device->CreateUnorderedAccessView(
+                    state->motion_field_texture.Get(), nullptr,
+                    &state->motion_field_uav);
+              }
               if (FAILED(create_result)) {
                 state->gpu_frame_textures = {};
                 state->gpu_frame_views = {};
                 state->difference_texture.Reset();
                 state->difference_view.Reset();
+                state->motion_field_texture.Reset();
+                state->motion_field_view.Reset();
+                state->motion_field_uav.Reset();
                 state->gpu_pipeline_error =
                     "No se pudieron crear los recursos de procesamiento GPU.";
-              } else if (state->temporal_difference_shader) {
+              } else if (state->temporal_difference_shader &&
+                         state->motion_estimation_shader) {
                 state->gpu_pipeline_error.clear();
-              } else {
+              } else if (!state->temporal_difference_shader &&
+                         !state->motion_estimation_shader) {
+                state->gpu_pipeline_error =
+                    "No se pudieron preparar los shaders de procesamiento en GPU.";
+              } else if (!state->temporal_difference_shader) {
                 state->gpu_pipeline_error =
                     "No se pudo preparar el shader de comparación temporal en GPU.";
+              } else {
+                state->gpu_pipeline_error =
+                    "No se pudo preparar el shader de estimación de movimiento en GPU.";
               }
             }
 
@@ -367,6 +552,8 @@ WindowCaptureSession::WindowCaptureSession(HWND window)
               state->gpu_frames_ready =
                   std::min(state->gpu_frames_ready + 1, 2u);
               ++state->gpu_frames_queued;
+              bool difference_dispatched = false;
+              bool motion_dispatched = false;
               if (state->gpu_frames_ready >= 2 &&
                   state->temporal_difference_shader &&
                   state->gpu_frame_views[0] && state->gpu_frame_views[1] &&
@@ -395,6 +582,40 @@ WindowCaptureSession::WindowCaptureSession(HWND window)
                     0, 1, null_output_views, nullptr);
                 state->context->CSSetShader(nullptr, nullptr, 0);
                 ++state->gpu_comparisons;
+                difference_dispatched = true;
+              }
+              if (state->gpu_frames_ready >= 2 &&
+                  state->motion_estimation_shader &&
+                  state->gpu_frame_views[0] && state->gpu_frame_views[1] &&
+                  state->motion_field_uav) {
+                ID3D11ShaderResourceView* input_views[] = {
+                    state->gpu_frame_views[1 - write_index].Get(),
+                    state->gpu_frame_views[write_index].Get(),
+                };
+                ID3D11UnorderedAccessView* output_views[] = {
+                    state->motion_field_uav.Get(),
+                };
+                state->context->CSSetShader(
+                    state->motion_estimation_shader.Get(), nullptr, 0);
+                state->context->CSSetShaderResources(0, 2, input_views);
+                state->context->CSSetUnorderedAccessViews(
+                    0, 1, output_views, nullptr);
+                state->context->Dispatch(
+                    (processing_description.Width + 127) / 128,
+                    (processing_description.Height + 127) / 128, 1);
+                ID3D11ShaderResourceView* null_input_views[] = {
+                    nullptr, nullptr,
+                };
+                ID3D11UnorderedAccessView* null_output_views[] = {nullptr};
+                state->context->CSSetShaderResources(0, 2, null_input_views);
+                state->context->CSSetUnorderedAccessViews(
+                    0, 1, null_output_views, nullptr);
+                state->context->CSSetShader(nullptr, nullptr, 0);
+                ++state->gpu_motion_estimates;
+                state->gpu_motion_field_ready = true;
+                motion_dispatched = true;
+              }
+              if (difference_dispatched && motion_dispatched) {
                 state->gpu_pipeline_error.clear();
               }
             }
@@ -441,7 +662,11 @@ void WindowCaptureSession::Stop() {
     state_->gpu_frame_views = {};
     state_->difference_texture.Reset();
     state_->difference_view.Reset();
+    state_->motion_field_texture.Reset();
+    state_->motion_field_view.Reset();
+    state_->motion_field_uav.Reset();
     state_->gpu_frames_ready = 0;
+    state_->gpu_motion_field_ready = false;
   }
 
   if (frame_pool_) {
@@ -491,7 +716,9 @@ WindowCaptureMetrics WindowCaptureSession::GetMetrics() const {
       state_->height,
       state_->gpu_frames_queued,
       state_->gpu_comparisons,
+      state_->gpu_motion_estimates,
       state_->gpu_frames_ready >= 2,
+      state_->gpu_motion_field_ready,
       state_->gpu_pipeline_error,
   };
 }

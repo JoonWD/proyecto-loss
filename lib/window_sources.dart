@@ -129,7 +129,9 @@ class WindowCaptureMetrics {
     required this.height,
     this.gpuFramesQueued = 0,
     this.gpuComparisons = 0,
+    this.gpuMotionEstimates = 0,
     this.gpuFramePairReady = false,
+    this.gpuMotionFieldReady = false,
     this.gpuPipelineError,
   });
 
@@ -141,7 +143,9 @@ class WindowCaptureMetrics {
   final int height;
   final int gpuFramesQueued;
   final int gpuComparisons;
+  final int gpuMotionEstimates;
   final bool gpuFramePairReady;
+  final bool gpuMotionFieldReady;
   final String? gpuPipelineError;
 
   String get displayResolution =>
@@ -156,7 +160,9 @@ class WindowCaptureMetrics {
     final height = map['height'];
     final gpuFramesQueued = map['gpuFramesQueued'];
     final gpuComparisons = map['gpuComparisons'];
+    final gpuMotionEstimates = map['gpuMotionEstimates'];
     final gpuFramePairReady = map['gpuFramePairReady'];
+    final gpuMotionFieldReady = map['gpuMotionFieldReady'];
     final gpuPipelineError = map['gpuPipelineError'];
 
     if (running is! bool ||
@@ -167,7 +173,9 @@ class WindowCaptureMetrics {
         height is! int ||
         (gpuFramesQueued != null && gpuFramesQueued is! int) ||
         (gpuComparisons != null && gpuComparisons is! int) ||
+        (gpuMotionEstimates != null && gpuMotionEstimates is! int) ||
         (gpuFramePairReady != null && gpuFramePairReady is! bool) ||
+        (gpuMotionFieldReady != null && gpuMotionFieldReady is! bool) ||
         (gpuPipelineError != null && gpuPipelineError is! String)) {
       throw const FormatException(
         'Respuesta inválida al consultar la captura.',
@@ -186,7 +194,9 @@ class WindowCaptureMetrics {
       height: height,
       gpuFramesQueued: gpuFramesQueued is int ? gpuFramesQueued : 0,
       gpuComparisons: gpuComparisons is int ? gpuComparisons : 0,
+      gpuMotionEstimates: gpuMotionEstimates is int ? gpuMotionEstimates : 0,
       gpuFramePairReady: gpuFramePairReady is bool && gpuFramePairReady,
+      gpuMotionFieldReady: gpuMotionFieldReady is bool && gpuMotionFieldReady,
       gpuPipelineError: parsedGpuPipelineError,
     );
   }

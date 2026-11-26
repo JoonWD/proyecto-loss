@@ -15,10 +15,13 @@ resolución y una tendencia de los FPS capturados durante los últimos 30 segund
 La medición usa las marcas de tiempo del compositor de Windows; puede diferir
 del contador interno de FPS que muestra un juego. Los fotogramas permanecen en
 GPU mediante dos buffers D3D11 consecutivos, independientes de la vista previa
-de Flutter y sin lectura de píxeles a la CPU. Un shader de cómputo experimental
-calcula la diferencia por píxel entre dos capturas y conserva el resultado en
-GPU. Esta prueba no genera fotogramas intermedios ni debe confundirse con
-interpolación.
+de Flutter y sin lectura de píxeles a la CPU. Los shaders de cómputo calculan
+la diferencia por píxel y una estimación inicial de movimiento por bloques;
+ambos resultados permanecen en texturas GPU. La estimación compara bloques de
+16 × 16 píxeles con cuatro muestras de luminancia y búsqueda entera completa
+hasta ±8 píxeles. Una prueba nativa ejecuta el mismo shader en D3D11 y valida
+desplazamientos sintéticos y escenas estáticas; todavía falta validar imágenes
+reales y el campo no se usa para sintetizar fotogramas intermedios.
 En sistemas compatibles, el cursor del sistema se excluye; los cambios visuales
 de la aplicación provocados por el mouse (como controles o efectos al pasar por
 encima) sí cuentan como fotogramas. La generación de cuadros intermedios sigue
@@ -55,6 +58,18 @@ flutter analyze
 flutter test
 flutter build windows --release
 ```
+
+Para ejecutar las pruebas del shader de movimiento en una GPU D3D11:
+
+```powershell
+cmake -S windows\tests -B build\native-motion-tests -G "Visual Studio 17 2022" -A x64
+cmake --build build\native-motion-tests --config Release
+.\build\native-motion-tests\Release\motion_estimation_test.exe windows\runner\window_capture_session.cpp
+```
+
+La prueba copia su campo de salida a CPU únicamente para verificar los
+resultados. Para medir solo el despacho del shader (sin captura ni otros pases),
+añade `--benchmark` al ejecutar el programa.
 
 ## Otras plataformas
 
