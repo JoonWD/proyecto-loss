@@ -1,6 +1,7 @@
 #include "window_capture_session.h"
 
 #include <d3d11.h>
+#include <d3d11_4.h>
 #include <dxgi1_2.h>
 #include <windows.graphics.capture.interop.h>
 #include <windows.graphics.directx.direct3d11.interop.h>
@@ -12,9 +13,12 @@
 #include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
 #include <winrt/base.h>
 
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <deque>
 #include <mutex>
+#include <string>
 
 namespace {
 
@@ -23,6 +27,12 @@ namespace directx = winrt::Windows::Graphics::DirectX;
 namespace direct3d = winrt::Windows::Graphics::DirectX::Direct3D11;
 
 constexpr auto kFrameRateWindow = std::chrono::milliseconds(500);
+
+struct CaptureDevice {
+  direct3d::IDirect3DDevice winrt_device{nullptr};
+  Microsoft::WRL::ComPtr<ID3D11Device> d3d_device;
+  Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
+};
 
 Microsoft::WRL::ComPtr<IDXGIAdapter> FindAdapterForMonitor(HMONITOR monitor) {
   Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
@@ -58,7 +68,7 @@ Microsoft::WRL::ComPtr<IDXGIAdapter> FindAdapterForMonitor(HMONITOR monitor) {
   return nullptr;
 }
 
-direct3d::IDirect3DDevice CreateCaptureDevice(HMONITOR monitor) {
+CaptureDevice CreateCaptureDevice(HMONITOR monitor) {
   auto adapter = FindAdapterForMonitor(monitor);
 
   Microsoft::WRL::ComPtr<ID3D11Device> d3d_device;
@@ -69,6 +79,11 @@ direct3d::IDirect3DDevice CreateCaptureDevice(HMONITOR monitor) {
       nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0,
       D3D11_SDK_VERSION, &d3d_device, nullptr, &context));
 
+  Microsoft::WRL::ComPtr<ID3D11Multithread> multithread;
+  if (SUCCEEDED(d3d_device.As(&multithread))) {
+    multithread->SetMultithreadProtected(TRUE);
+  }
+
   Microsoft::WRL::ComPtr<IDXGIDevice> dxgi_device;
   winrt::check_hresult(d3d_device.As(&dxgi_device));
 
@@ -76,7 +91,11 @@ direct3d::IDirect3DDevice CreateCaptureDevice(HMONITOR monitor) {
   winrt::check_hresult(
       CreateDirect3D11DeviceFromDXGIDevice(dxgi_device.Get(),
                                            inspectable.put()));
-  return inspectable.as<direct3d::IDirect3DDevice>();
+  return {
+      inspectable.as<direct3d::IDirect3DDevice>(),
+      std::move(d3d_device),
+      std::move(context),
+  };
 }
 
 }  // namespace
@@ -91,8 +110,15 @@ struct WindowCaptureSession::State {
   bool running = false;
   bool window_closed = false;
   unsigned long long frames_captured = 0;
+  unsigned long long gpu_frames_queued = 0;
+  unsigned int gpu_frames_ready = 0;
   int width = 0;
   int height = 0;
+  size_t next_gpu_texture_index = 0;
+  std::string gpu_pipeline_error;
+  Microsoft::WRL::ComPtr<ID3D11Device> d3d_device;
+  Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
+  std::array<Microsoft::WRL::ComPtr<ID3D11Texture2D>, 2> gpu_frame_textures;
   std::deque<FrameSample> recent_frames;
 };
 
@@ -109,7 +135,10 @@ WindowCaptureSession::WindowCaptureSession(HWND window)
   }
 
   const HMONITOR monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
-  auto device = CreateCaptureDevice(monitor);
+  auto capture_device = CreateCaptureDevice(monitor);
+  auto device = capture_device.winrt_device;
+  state_->d3d_device = capture_device.d3d_device;
+  state_->context = capture_device.context;
 
   auto interop = winrt::get_activation_factory<capture::GraphicsCaptureItem,
                                                 IGraphicsCaptureItemInterop>();
@@ -149,6 +178,9 @@ WindowCaptureSession::WindowCaptureSession(HWND window)
           bool size_changed = false;
           {
             std::lock_guard<std::mutex> lock(state->mutex);
+            if (!state->running) {
+              break;
+            }
             size_changed = state->width != content_size.Width ||
                            state->height != content_size.Height;
             ++state->frames_captured;
@@ -172,6 +204,83 @@ WindowCaptureSession::WindowCaptureSession(HWND window)
                 2, content_size);
             break;
           }
+
+          try {
+            const auto surface = frame.Surface();
+            Microsoft::WRL::ComPtr<
+                ::Windows::Graphics::DirectX::Direct3D11::
+                    IDirect3DDxgiInterfaceAccess>
+                access;
+            winrt::check_hresult(winrt::get_unknown(surface)->QueryInterface(
+                IID_PPV_ARGS(&access)));
+            Microsoft::WRL::ComPtr<ID3D11Texture2D> source_texture;
+            winrt::check_hresult(
+                access->GetInterface(IID_PPV_ARGS(&source_texture)));
+
+            std::lock_guard<std::mutex> lock(state->mutex);
+            if (!state->running) {
+              continue;
+            }
+            D3D11_TEXTURE2D_DESC source_description{};
+            source_texture->GetDesc(&source_description);
+            D3D11_TEXTURE2D_DESC processing_description =
+                source_description;
+            processing_description.Usage = D3D11_USAGE_DEFAULT;
+            processing_description.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            processing_description.CPUAccessFlags = 0;
+            processing_description.MiscFlags = 0;
+
+            bool needs_new_textures =
+                !state->gpu_frame_textures[0] ||
+                !state->gpu_frame_textures[1];
+            if (!needs_new_textures) {
+              D3D11_TEXTURE2D_DESC current_description{};
+              state->gpu_frame_textures[0]->GetDesc(&current_description);
+              needs_new_textures =
+                  current_description.Width != processing_description.Width ||
+                  current_description.Height !=
+                      processing_description.Height ||
+                  current_description.Format != processing_description.Format;
+            }
+            if (needs_new_textures) {
+              state->gpu_frame_textures = {};
+              HRESULT create_result = state->d3d_device->CreateTexture2D(
+                  &processing_description, nullptr,
+                  &state->gpu_frame_textures[0]);
+              if (SUCCEEDED(create_result)) {
+                create_result = state->d3d_device->CreateTexture2D(
+                    &processing_description, nullptr,
+                    &state->gpu_frame_textures[1]);
+              }
+              if (FAILED(create_result)) {
+                state->gpu_frame_textures = {};
+                state->gpu_frames_ready = 0;
+                state->gpu_pipeline_error =
+                    "No se pudieron crear los buffers GPU de captura.";
+              } else {
+                state->gpu_frames_ready = 0;
+                state->next_gpu_texture_index = 0;
+                state->gpu_pipeline_error.clear();
+              }
+            }
+
+            if (state->gpu_frame_textures[0] &&
+                state->gpu_frame_textures[1]) {
+              const auto write_index = state->next_gpu_texture_index;
+              state->context->CopyResource(
+                  state->gpu_frame_textures[write_index].Get(),
+                  source_texture.Get());
+              state->next_gpu_texture_index = 1 - write_index;
+              state->gpu_frames_ready =
+                  std::min(state->gpu_frames_ready + 1, 2u);
+              ++state->gpu_frames_queued;
+              state->gpu_pipeline_error.clear();
+            }
+          } catch (const winrt::hresult_error&) {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            state->gpu_pipeline_error =
+                "No se pudo acceder al fotograma GPU capturado.";
+          }
         }
       });
 
@@ -188,7 +297,12 @@ WindowCaptureSession::WindowCaptureSession(HWND window)
     state_->running = true;
   }
 
-  capture_session_.StartCapture();
+  try {
+    capture_session_.StartCapture();
+  } catch (const winrt::hresult_error&) {
+    Stop();
+    throw;
+  }
 }
 
 WindowCaptureSession::~WindowCaptureSession() { Stop(); }
@@ -201,12 +315,22 @@ void WindowCaptureSession::Stop() {
   {
     std::lock_guard<std::mutex> lock(state_->mutex);
     state_->running = false;
+    state_->gpu_frame_textures = {};
+    state_->gpu_frames_ready = 0;
   }
 
-  frame_pool_.FrameArrived(frame_arrived_token_);
-  item_.Closed(closed_token_);
-  capture_session_.Close();
-  frame_pool_.Close();
+  if (frame_pool_) {
+    frame_pool_.FrameArrived(frame_arrived_token_);
+  }
+  if (item_) {
+    item_.Closed(closed_token_);
+  }
+  if (capture_session_) {
+    capture_session_.Close();
+  }
+  if (frame_pool_) {
+    frame_pool_.Close();
+  }
 
   capture_session_ = nullptr;
   frame_pool_ = nullptr;
@@ -240,5 +364,8 @@ WindowCaptureMetrics WindowCaptureSession::GetMetrics() const {
       frames_per_second,
       state_->width,
       state_->height,
+      state_->gpu_frames_queued,
+      state_->gpu_frames_ready >= 2,
+      state_->gpu_pipeline_error,
   };
 }

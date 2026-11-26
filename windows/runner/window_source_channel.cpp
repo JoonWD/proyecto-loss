@@ -159,6 +159,15 @@ flutter::EncodableMap ToEncodableMap(const WindowCaptureMetrics& metrics) {
       flutter::EncodableValue(metrics.width);
   result[flutter::EncodableValue("height")] =
       flutter::EncodableValue(metrics.height);
+  result[flutter::EncodableValue("gpuFramesQueued")] =
+      flutter::EncodableValue(
+          static_cast<int64_t>(metrics.gpu_frames_queued));
+  result[flutter::EncodableValue("gpuFramePairReady")] =
+      flutter::EncodableValue(metrics.gpu_frame_pair_ready);
+  result[flutter::EncodableValue("gpuPipelineError")] =
+      metrics.gpu_pipeline_error.empty()
+          ? flutter::EncodableValue()
+          : flutter::EncodableValue(metrics.gpu_pipeline_error);
   return result;
 }
 

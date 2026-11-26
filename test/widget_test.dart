@@ -200,7 +200,7 @@ void main() {
     expect(find.textContaining('165 Hz'), findsOneWidget);
     expect(find.textContaining('player.exe'), findsNothing);
     expect(
-      find.textContaining('La captura nativa cuenta los fotogramas'),
+      find.textContaining('Los fotogramas capturados se mantienen en GPU'),
       findsOneWidget,
     );
   });
@@ -240,6 +240,8 @@ void main() {
               framesPerSecond: 144,
               width: 2560,
               height: 1440,
+              gpuFramesQueued: 72,
+              gpuFramePairReady: true,
             );
           },
           stopWindowCapture: () async {},
@@ -264,6 +266,10 @@ void main() {
 
     expect(statusRequests, greaterThanOrEqualTo(1));
     expect(find.text('Captura activa · 2560 × 1440'), findsOneWidget);
+    expect(
+      find.text('Copias GPU enviadas: 72 · par consecutivo listo'),
+      findsOneWidget,
+    );
     expect(find.textContaining('fotogramas recibidos'), findsNothing);
     expect(find.text('144 FPS'), findsOneWidget);
     expect(find.text('Detener captura'), findsOneWidget);
@@ -272,6 +278,24 @@ void main() {
     expect(find.text('FOTOGRAMAS CAPTURADOS'), findsNothing);
     final trend = tester.widget<FpsTrendChart>(find.byType(FpsTrendChart));
     expect(trend.points.length, greaterThan(1));
+  });
+
+  test('parses GPU staging metrics from native capture status', () {
+    final metrics = WindowCaptureMetrics.fromMap({
+      'running': true,
+      'windowClosed': false,
+      'framesCaptured': 1,
+      'framesPerSecond': 60,
+      'width': 1920,
+      'height': 1080,
+      'gpuFramesQueued': 3,
+      'gpuFramePairReady': true,
+      'gpuPipelineError': null,
+    });
+
+    expect(metrics.gpuFramesQueued, 3);
+    expect(metrics.gpuFramePairReady, isTrue);
+    expect(metrics.gpuPipelineError, isNull);
   });
 
   testWidgets('fits a narrow desktop window without layout errors', (

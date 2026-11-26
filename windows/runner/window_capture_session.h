@@ -3,6 +3,8 @@
 
 #include <windows.h>
 
+#include <cstdint>
+#include <string>
 #include <memory>
 
 #include <winrt/Windows.Graphics.Capture.h>
@@ -16,6 +18,9 @@ struct WindowCaptureMetrics {
   double frames_per_second;
   int width;
   int height;
+  unsigned long long gpu_frames_queued;
+  bool gpu_frame_pair_ready;
+  std::string gpu_pipeline_error;
 };
 
 class WindowCaptureSession {

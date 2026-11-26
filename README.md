@@ -14,12 +14,14 @@ fotogramas con Windows Graphics Capture y Direct3D 11. La aplicación muestra la
 resolución y una tendencia de los FPS capturados durante los últimos 30 segundos.
 La medición usa las marcas de tiempo del compositor de Windows; puede diferir
 del contador interno de FPS que muestra un juego. Los fotogramas permanecen en
-la GPU. En sistemas compatibles, el cursor del sistema se excluye; los cambios
-visuales de la aplicación provocados por el mouse (como controles o efectos al
-pasar por encima) sí cuentan como fotogramas. Todavía no se presentan en una
-vista previa ni se procesan para generar cuadros intermedios. La captura requiere
-Windows 10 versión 1903 o posterior y depende de que Windows permita capturar el
-contenido de la ventana.
+GPU mediante dos buffers D3D11 consecutivos, independientes de la vista previa
+de Flutter y sin lectura de píxeles a la CPU. Esta preparación es una base para
+el futuro procesamiento temporal; aún no aplica efectos ni genera fotogramas.
+En sistemas compatibles, el cursor del sistema se excluye; los cambios visuales
+de la aplicación provocados por el mouse (como controles o efectos al pasar por
+encima) sí cuentan como fotogramas. La generación de cuadros intermedios sigue
+pendiente. La captura requiere Windows 10 versión 1903 o posterior y depende de
+que Windows permita capturar el contenido de la ventana.
 
 El monitor asociado, su resolución y frecuencia de refresco se muestran para
 informar las decisiones futuras de salida. La captura elige el adaptador gráfico

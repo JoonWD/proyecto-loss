@@ -127,6 +127,9 @@ class WindowCaptureMetrics {
     required this.framesPerSecond,
     required this.width,
     required this.height,
+    this.gpuFramesQueued = 0,
+    this.gpuFramePairReady = false,
+    this.gpuPipelineError,
   });
 
   final bool running;
@@ -135,6 +138,9 @@ class WindowCaptureMetrics {
   final double framesPerSecond;
   final int width;
   final int height;
+  final int gpuFramesQueued;
+  final bool gpuFramePairReady;
+  final String? gpuPipelineError;
 
   String get displayResolution =>
       width > 0 && height > 0 ? '$width × $height' : 'Esperando fotogramas…';
@@ -146,18 +152,27 @@ class WindowCaptureMetrics {
     final framesPerSecond = map['framesPerSecond'];
     final width = map['width'];
     final height = map['height'];
+    final gpuFramesQueued = map['gpuFramesQueued'];
+    final gpuFramePairReady = map['gpuFramePairReady'];
+    final gpuPipelineError = map['gpuPipelineError'];
 
     if (running is! bool ||
         windowClosed is! bool ||
         framesCaptured is! int ||
         framesPerSecond is! num ||
         width is! int ||
-        height is! int) {
+        height is! int ||
+        (gpuFramesQueued != null && gpuFramesQueued is! int) ||
+        (gpuFramePairReady != null && gpuFramePairReady is! bool) ||
+        (gpuPipelineError != null && gpuPipelineError is! String)) {
       throw const FormatException(
         'Respuesta inválida al consultar la captura.',
       );
     }
 
+    final parsedGpuPipelineError = gpuPipelineError is String
+        ? gpuPipelineError
+        : null;
     return WindowCaptureMetrics(
       running: running,
       windowClosed: windowClosed,
@@ -165,6 +180,9 @@ class WindowCaptureMetrics {
       framesPerSecond: framesPerSecond.toDouble(),
       width: width,
       height: height,
+      gpuFramesQueued: gpuFramesQueued is int ? gpuFramesQueued : 0,
+      gpuFramePairReady: gpuFramePairReady is bool && gpuFramePairReady,
+      gpuPipelineError: parsedGpuPipelineError,
     );
   }
 }

@@ -996,8 +996,7 @@ class _SourceCard extends StatelessWidget {
                                 padding: const EdgeInsets.symmetric(
                                   horizontal: 8,
                                 ),
-                                tapTargetSize:
-                                    MaterialTapTargetSize.shrinkWrap,
+                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                               ),
                             ),
                           ),
@@ -1184,6 +1183,23 @@ class _WindowSourceCard extends StatelessWidget {
               style: const TextStyle(color: _accent, fontSize: 11),
             ),
           ],
+          if (captureMetrics?.running == true) ...[
+            const SizedBox(height: 12),
+            Text(
+              'Copias GPU enviadas: '
+              '${captureMetrics!.gpuFramesQueued}'
+              '${captureMetrics!.gpuFramePairReady ? ' · par consecutivo listo' : ''}',
+              style: const TextStyle(color: _mutedText, fontSize: 10),
+            ),
+          ],
+          if (captureMetrics?.gpuPipelineError case final gpuPipelineError?)
+            if (gpuPipelineError.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              Text(
+                gpuPipelineError,
+                style: const TextStyle(color: Color(0xFFFFC979), fontSize: 10),
+              ),
+            ],
           if (captureError != null) ...[
             const SizedBox(height: 10),
             Text(
@@ -1254,7 +1270,7 @@ class _WindowSourceCard extends StatelessWidget {
           ),
           const SizedBox(height: 10),
           const Text(
-            'Los datos del monitor corresponden al momento de selección. La captura nativa cuenta los fotogramas sin copiarlos a la CPU; la vista previa y la generación aún están pendientes.',
+            'Los datos del monitor corresponden al momento de selección. Los fotogramas capturados se mantienen en GPU; la generación de fotogramas sigue pendiente.',
             style: TextStyle(color: _mutedText, fontSize: 10, height: 1.4),
           ),
         ],
