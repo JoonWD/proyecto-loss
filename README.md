@@ -3,7 +3,8 @@
 Aplicación experimental para explorar el escalado y procesamiento de video. En
 esta etapa permite seleccionar un video local y consultar su duración,
 resolución y FPS cuando el sistema puede leer esos metadatos. Todavía no procesa
-videos ni genera cuadros intermedios.
+los archivos locales. La captura de ventanas incluye un modo experimental de
+generación de cuadros intermedios.
 Si el sistema no proporciona todos los datos, FPSvideo usa FFprobe como
 alternativa.
 La lectura completa de algunos archivos MKV sigue pendiente; en la prueba
@@ -21,12 +22,12 @@ ambos resultados permanecen en texturas GPU. La estimación compara bloques de
 16 × 16 píxeles con cuatro muestras de luminancia y búsqueda entera completa
 hasta ±8 píxeles. Una prueba nativa ejecuta el mismo shader en D3D11 y valida
 desplazamientos sintéticos y escenas estáticas; todavía falta validar imágenes
-reales y el campo no se usa para sintetizar fotogramas intermedios.
+reales y el campo no constituye por sí solo un método de interpolación robusto.
 En sistemas compatibles, el cursor del sistema se excluye; los cambios visuales
 de la aplicación provocados por el mouse (como controles o efectos al pasar por
 encima) sí cuentan como fotogramas. La generación de cuadros intermedios sigue
-pendiente. La captura requiere Windows 10 versión 1903 o posterior y depende de
-que Windows permita capturar el contenido de la ventana.
+siendo experimental. La captura requiere Windows 10 versión 1903 o posterior y
+depende de que Windows permita capturar el contenido de la ventana.
 
 El monitor asociado, su resolución y frecuencia de refresco se muestran para
 informar las decisiones futuras de salida. La captura elige el adaptador gráfico
@@ -82,6 +83,25 @@ entrega el frame hasta que se encolan las operaciones; incluye la preparación
 de recursos si hace falta, pero no el tiempo de ejecución de GPU. Compáralos
 con el benchmark sintético para observar el impacto de los fotogramas reales,
 sin interpretarlos como FPS generados.
+
+## Generación experimental de fotogramas
+
+En Windows, inicia la captura de una ventana y selecciona **Probar generación**
+para abrir una ventana D3D11 independiente. Por cada frame capturado, el
+prototipo presenta el frame previo y un intermedio sintetizado usando el campo
+de movimiento SAD por bloques. En una prueba visual con un video de YouTube
+reproducido en Edge a 1366 × 768, se observó imagen en movimiento en la salida:
+29.79 FPS capturados y 61.88 llamadas de presentación exitosas por segundo.
+Las últimas muestras GPU fueron 0.03 ms (copia), 0.04 ms (diferencia) y
+1.10 ms (movimiento). Son mediciones de una sesión y no promedios ni garantía
+de rendimiento en otros equipos.
+
+La estimación SAD usa cuatro muestras por bloque de 16 × 16 y busca
+desplazamientos hasta ±8 píxeles. La salida puede contener artefactos, en
+especial con oclusiones, movimiento rápido o cambios de escena. **FPS de
+salida** cuenta llamadas `Present` exitosas; no mide refrescos únicos
+confirmados en el monitor ni demuestra por sí solo la calidad percibida. Este
+prototipo no integra FSR ni DLSS y todavía no es una solución de uso general.
 
 ## Otras plataformas
 

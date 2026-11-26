@@ -114,6 +114,8 @@ class GenerationHomePage extends StatefulWidget {
     this.startWindowCapture,
     this.readWindowCaptureStatus,
     this.stopWindowCapture,
+    this.startGenerationPreview,
+    this.stopGenerationPreview,
   });
 
   final Future<VideoSource?> Function()? pickVideo;
@@ -122,6 +124,8 @@ class GenerationHomePage extends StatefulWidget {
   final Future<WindowCaptureMetrics> Function(int windowId)? startWindowCapture;
   final Future<WindowCaptureMetrics> Function()? readWindowCaptureStatus;
   final Future<void> Function()? stopWindowCapture;
+  final Future<WindowCaptureMetrics> Function()? startGenerationPreview;
+  final Future<WindowCaptureMetrics> Function()? stopGenerationPreview;
 
   @override
   State<GenerationHomePage> createState() => _GenerationHomePageState();
@@ -140,6 +144,7 @@ class _GenerationHomePageState extends State<GenerationHomePage> {
   List<FpsTrendPoint> _captureTrendPoints = const [];
   String? _captureError;
   var _isStartingCapture = false;
+  var _isTogglingGenerationPreview = false;
   var _isRefreshingCaptureStatus = false;
   var _captureSessionGeneration = 0;
   Timer? _captureStatusTimer;
@@ -449,6 +454,59 @@ class _GenerationHomePageState extends State<GenerationHomePage> {
     }
   }
 
+  Future<void> _toggleGenerationPreview() async {
+    final metrics = _captureMetrics;
+    if (metrics?.running != true || _isTogglingGenerationPreview) {
+      return;
+    }
+
+    setState(() {
+      _isTogglingGenerationPreview = true;
+      _captureError = null;
+    });
+
+    try {
+      final updatedMetrics = metrics!.generationPreviewRunning
+          ? await (widget.stopGenerationPreview ??
+                _windowSourceService.stopGenerationPreview)()
+          : await (widget.startGenerationPreview ??
+                _windowSourceService.startGenerationPreview)();
+      if (mounted) {
+        setState(() {
+          _captureMetrics = updatedMetrics;
+          _captureError = updatedMetrics.generationError;
+        });
+      }
+    } on PlatformException catch (error) {
+      if (mounted) {
+        setState(() {
+          _captureError =
+              'No se pudo iniciar la generación (${error.code}): '
+              '${error.message ?? 'error del sistema'}';
+        });
+      }
+    } on MissingPluginException {
+      if (mounted) {
+        setState(() {
+          _captureError =
+              'La generación experimental solo está disponible en Windows.';
+        });
+      }
+    } on FormatException catch (error) {
+      if (mounted) {
+        setState(() {
+          _captureError = error.message;
+        });
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isTogglingGenerationPreview = false;
+        });
+      }
+    }
+  }
+
   Future<void> _refreshWindowCaptureStatus() async {
     if (_isRefreshingCaptureStatus) {
       return;
@@ -466,6 +524,7 @@ class _GenerationHomePageState extends State<GenerationHomePage> {
 
       setState(() {
         _captureMetrics = metrics;
+        _captureError = metrics.generationError;
         _recordCaptureTrendPoint(metrics.framesPerSecond);
         if (metrics.windowClosed) {
           _captureError = 'La ventana seleccionada se cerró.';
@@ -575,6 +634,8 @@ class _GenerationHomePageState extends State<GenerationHomePage> {
                     captureError: _captureError,
                     isStartingCapture: _isStartingCapture,
                     onToggleCapture: _toggleWindowCapture,
+                    isTogglingGenerationPreview: _isTogglingGenerationPreview,
+                    onToggleGenerationPreview: _toggleGenerationPreview,
                   ),
                 ),
               ],
@@ -743,6 +804,8 @@ class _Dashboard extends StatelessWidget {
     required this.captureError,
     required this.isStartingCapture,
     required this.onToggleCapture,
+    required this.isTogglingGenerationPreview,
+    required this.onToggleGenerationPreview,
   });
 
   final bool compact;
@@ -761,6 +824,8 @@ class _Dashboard extends StatelessWidget {
   final String? captureError;
   final bool isStartingCapture;
   final VoidCallback onToggleCapture;
+  final bool isTogglingGenerationPreview;
+  final VoidCallback onToggleGenerationPreview;
 
   @override
   Widget build(BuildContext context) {
@@ -800,6 +865,8 @@ class _Dashboard extends StatelessWidget {
                 captureError: captureError,
                 isStartingCapture: isStartingCapture,
                 onToggleCapture: onToggleCapture,
+                isTogglingGenerationPreview: isTogglingGenerationPreview,
+                onToggleGenerationPreview: onToggleGenerationPreview,
               ),
               const SizedBox(height: 16),
               _MetricsRow(
@@ -1100,6 +1167,8 @@ class _WindowSourceCard extends StatelessWidget {
     required this.captureError,
     required this.isStartingCapture,
     required this.onToggleCapture,
+    required this.isTogglingGenerationPreview,
+    required this.onToggleGenerationPreview,
   });
 
   final WindowSource? selectedWindow;
@@ -1110,6 +1179,8 @@ class _WindowSourceCard extends StatelessWidget {
   final String? captureError;
   final bool isStartingCapture;
   final VoidCallback onToggleCapture;
+  final bool isTogglingGenerationPreview;
+  final VoidCallback onToggleGenerationPreview;
 
   @override
   Widget build(BuildContext context) {
@@ -1228,6 +1299,21 @@ class _WindowSourceCard extends StatelessWidget {
                 style: const TextStyle(color: _mutedText, fontSize: 10),
               ),
             ],
+            if (captureMetrics!.generationPreviewRunning) ...[
+              const SizedBox(height: 6),
+              Text(
+                'Intermedios generados: '
+                '${captureMetrics!.generatedFrames} · frames presentados: '
+                '${captureMetrics!.presentedFrames}',
+                style: const TextStyle(color: _mutedText, fontSize: 10),
+              ),
+              const SizedBox(height: 6),
+              Text(
+                'CPU de salida (última muestra): '
+                '${captureMetrics!.generationCpuMs.toStringAsFixed(2)} ms',
+                style: const TextStyle(color: _mutedText, fontSize: 10),
+              ),
+            ],
           ],
           if (captureMetrics?.gpuTimingError case final gpuTimingError?)
             if (gpuTimingError.isNotEmpty) ...[
@@ -1242,6 +1328,14 @@ class _WindowSourceCard extends StatelessWidget {
               const SizedBox(height: 8),
               Text(
                 gpuPipelineError,
+                style: const TextStyle(color: Color(0xFFFFC979), fontSize: 10),
+              ),
+            ],
+          if (captureMetrics?.generationError case final generationError?)
+            if (generationError.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              Text(
+                generationError,
                 style: const TextStyle(color: Color(0xFFFFC979), fontSize: 10),
               ),
             ],
@@ -1311,11 +1405,38 @@ class _WindowSourceCard extends StatelessWidget {
                       : 'Iniciar captura',
                 ),
               ),
+              if (captureMetrics?.running == true)
+                OutlinedButton.icon(
+                  onPressed: isTogglingGenerationPreview
+                      ? null
+                      : onToggleGenerationPreview,
+                  icon: isTogglingGenerationPreview
+                      ? const SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : Icon(
+                          captureMetrics!.generationPreviewRunning
+                              ? Icons.stop_rounded
+                              : Icons.auto_awesome_rounded,
+                          size: 17,
+                        ),
+                  label: Text(
+                    isTogglingGenerationPreview
+                        ? 'Preparando…'
+                        : captureMetrics!.generationPreviewRunning
+                        ? 'Detener generación'
+                        : 'Probar generación',
+                  ),
+                ),
             ],
           ),
           const SizedBox(height: 10),
-          const Text(
-            'Los datos del monitor corresponden al momento de selección. Los fotogramas capturados se mantienen en GPU; la generación de fotogramas sigue pendiente.',
+          Text(
+            captureMetrics?.generationPreviewRunning == true
+                ? 'Prueba experimental: estima movimiento por bloques y presenta un intermedio en una ventana D3D11 separada. Puede generar artefactos. FPS de salida cuenta llamadas Present exitosas; no confirma refrescos únicos mostrados.'
+                : 'Los datos del monitor corresponden al momento de selección. Los fotogramas capturados se mantienen en GPU; la generación experimental aún no se ha iniciado.',
             style: TextStyle(color: _mutedText, fontSize: 10, height: 1.4),
           ),
         ],
@@ -1347,26 +1468,25 @@ class _MetricsRow extends StatelessWidget {
         return Wrap(
           spacing: 12,
           runSpacing: 12,
-          children:
-              [
-                    _MetricCard(
-                      label: captureMetrics?.running == true
-                          ? 'FPS CAPTURADOS'
-                          : 'FPS DE ENTRADA',
-                      value: captureMetrics?.running == true
-                          ? '${_formatFrameRate(captureMetrics!.framesPerSecond)} FPS'
-                          : frameRate == null
-                          ? '—'
-                          : '${_formatFrameRate(frameRate!)} FPS',
-                    ),
-                    _MetricCard(label: 'FPS DE SALIDA', value: '—'),
-                    FpsTrendChart(points: captureTrendPoints),
-                  ]
-                  .map(
-                    (card) =>
-                        SizedBox(width: cardWidth, height: 112, child: card),
-                  )
-                  .toList(),
+          children: [
+            _MetricCard(
+              label: captureMetrics?.running == true
+                  ? 'FPS CAPTURADOS'
+                  : 'FPS DE ENTRADA',
+              value: captureMetrics?.running == true
+                  ? '${_formatFrameRate(captureMetrics!.framesPerSecond)} FPS'
+                  : frameRate == null
+                  ? '—'
+                  : '${_formatFrameRate(frameRate!)} FPS',
+            ),
+            _MetricCard(
+              label: 'FPS DE SALIDA',
+              value: captureMetrics?.generationPreviewRunning == true
+                  ? '${_formatFrameRate(captureMetrics!.generationFramesPerSecond)} FPS'
+                  : '—',
+            ),
+            FpsTrendChart(points: captureTrendPoints),
+          ].map((card) => SizedBox(width: cardWidth, height: 112, child: card)).toList(),
         );
       },
     );
@@ -1448,8 +1568,9 @@ class _InfoCard extends StatelessWidget {
                 ),
                 SizedBox(height: 5),
                 Text(
-                  'El prototipo compara fotogramas consecutivos en GPU. '
-                  'La estimación de movimiento y la generación de fotogramas intermedios siguen pendientes.',
+                  'La prueba experimental estima movimiento por bloques y '
+                  'sintetiza un fotograma intermedio en GPU. Puede generar '
+                  'artefactos; no es una integración de FSR ni DLSS.',
                   style: TextStyle(
                     color: _mutedText,
                     fontSize: 11,

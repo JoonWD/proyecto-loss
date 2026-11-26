@@ -114,6 +114,34 @@ class WindowSourceService {
     return WindowCaptureMetrics.fromMap(response);
   }
 
+  Future<WindowCaptureMetrics> startGenerationPreview() async {
+    final response = await _channel.invokeMapMethod<Object?, Object?>(
+      'startGenerationPreview',
+    );
+    if (response == null) {
+      throw PlatformException(
+        code: 'empty_response',
+        message: 'Windows no devolvió el estado de la generación.',
+      );
+    }
+
+    return WindowCaptureMetrics.fromMap(response);
+  }
+
+  Future<WindowCaptureMetrics> stopGenerationPreview() async {
+    final response = await _channel.invokeMapMethod<Object?, Object?>(
+      'stopGenerationPreview',
+    );
+    if (response == null) {
+      throw PlatformException(
+        code: 'empty_response',
+        message: 'Windows no devolvió el estado de la generación.',
+      );
+    }
+
+    return WindowCaptureMetrics.fromMap(response);
+  }
+
   Future<void> stopCapture() async {
     await _channel.invokeMethod<void>('stopCapture');
   }
@@ -139,6 +167,12 @@ class WindowCaptureMetrics {
     this.gpuTimingError,
     this.captureCpuMs = 0,
     this.captureCpuSamples = 0,
+    this.generationPreviewRunning = false,
+    this.generatedFrames = 0,
+    this.presentedFrames = 0,
+    this.generationFramesPerSecond = 0,
+    this.generationCpuMs = 0,
+    this.generationError,
     this.gpuPipelineError,
   });
 
@@ -160,6 +194,12 @@ class WindowCaptureMetrics {
   final String? gpuTimingError;
   final double captureCpuMs;
   final int captureCpuSamples;
+  final bool generationPreviewRunning;
+  final int generatedFrames;
+  final int presentedFrames;
+  final double generationFramesPerSecond;
+  final double generationCpuMs;
+  final String? generationError;
   final String? gpuPipelineError;
 
   String get displayResolution =>
@@ -184,6 +224,12 @@ class WindowCaptureMetrics {
     final gpuTimingError = map['gpuTimingError'];
     final captureCpuMs = map['captureCpuMs'];
     final captureCpuSamples = map['captureCpuSamples'];
+    final generationPreviewRunning = map['generationPreviewRunning'];
+    final generatedFrames = map['generatedFrames'];
+    final presentedFrames = map['presentedFrames'];
+    final generationFramesPerSecond = map['generationFramesPerSecond'];
+    final generationCpuMs = map['generationCpuMs'];
+    final generationError = map['generationError'];
     final gpuPipelineError = map['gpuPipelineError'];
 
     if (running is! bool ||
@@ -204,6 +250,14 @@ class WindowCaptureMetrics {
         (gpuTimingError != null && gpuTimingError is! String) ||
         (captureCpuMs != null && captureCpuMs is! num) ||
         (captureCpuSamples != null && captureCpuSamples is! int) ||
+        (generationPreviewRunning != null &&
+            generationPreviewRunning is! bool) ||
+        (generatedFrames != null && generatedFrames is! int) ||
+        (presentedFrames != null && presentedFrames is! int) ||
+        (generationFramesPerSecond != null &&
+            generationFramesPerSecond is! num) ||
+        (generationCpuMs != null && generationCpuMs is! num) ||
+        (generationError != null && generationError is! String) ||
         (gpuPipelineError != null && gpuPipelineError is! String)) {
       throw const FormatException(
         'Respuesta inválida al consultar la captura.',
@@ -215,6 +269,9 @@ class WindowCaptureMetrics {
         : null;
     final parsedGpuTimingError = gpuTimingError is String
         ? gpuTimingError
+        : null;
+    final parsedGenerationError = generationError is String
+        ? generationError
         : null;
     return WindowCaptureMetrics(
       running: running,
@@ -229,14 +286,21 @@ class WindowCaptureMetrics {
       gpuFramePairReady: gpuFramePairReady is bool && gpuFramePairReady,
       gpuMotionFieldReady: gpuMotionFieldReady is bool && gpuMotionFieldReady,
       gpuCopyMs: gpuCopyMs is num ? gpuCopyMs.toDouble() : 0,
-      gpuDifferenceMs: gpuDifferenceMs is num
-          ? gpuDifferenceMs.toDouble()
-          : 0,
+      gpuDifferenceMs: gpuDifferenceMs is num ? gpuDifferenceMs.toDouble() : 0,
       gpuMotionMs: gpuMotionMs is num ? gpuMotionMs.toDouble() : 0,
       gpuTimingSamples: gpuTimingSamples is int ? gpuTimingSamples : 0,
       gpuTimingError: parsedGpuTimingError,
       captureCpuMs: captureCpuMs is num ? captureCpuMs.toDouble() : 0,
       captureCpuSamples: captureCpuSamples is int ? captureCpuSamples : 0,
+      generationPreviewRunning:
+          generationPreviewRunning is bool && generationPreviewRunning,
+      generatedFrames: generatedFrames is int ? generatedFrames : 0,
+      presentedFrames: presentedFrames is int ? presentedFrames : 0,
+      generationFramesPerSecond: generationFramesPerSecond is num
+          ? generationFramesPerSecond.toDouble()
+          : 0,
+      generationCpuMs: generationCpuMs is num ? generationCpuMs.toDouble() : 0,
+      generationError: parsedGenerationError,
       gpuPipelineError: parsedGpuPipelineError,
     );
   }

@@ -190,6 +190,22 @@ flutter::EncodableMap ToEncodableMap(const WindowCaptureMetrics& metrics) {
   result[flutter::EncodableValue("captureCpuSamples")] =
       flutter::EncodableValue(
           static_cast<int64_t>(metrics.capture_cpu_samples));
+  result[flutter::EncodableValue("generationPreviewRunning")] =
+      flutter::EncodableValue(metrics.generation_preview_running);
+  result[flutter::EncodableValue("generatedFrames")] =
+      flutter::EncodableValue(
+          static_cast<int64_t>(metrics.generated_frames));
+  result[flutter::EncodableValue("presentedFrames")] =
+      flutter::EncodableValue(
+          static_cast<int64_t>(metrics.presented_frames));
+  result[flutter::EncodableValue("generationFramesPerSecond")] =
+      flutter::EncodableValue(metrics.generation_frames_per_second);
+  result[flutter::EncodableValue("generationCpuMs")] =
+      flutter::EncodableValue(metrics.generation_cpu_ms);
+  result[flutter::EncodableValue("generationError")] =
+      metrics.generation_error.empty()
+          ? flutter::EncodableValue()
+          : flutter::EncodableValue(metrics.generation_error);
   result[flutter::EncodableValue("gpuPipelineError")] =
       metrics.gpu_pipeline_error.empty()
           ? flutter::EncodableValue()
@@ -291,6 +307,36 @@ WindowSourceChannel::WindowSourceChannel(
           result->Success(flutter::EncodableValue(ToEncodableMap(metrics)));
           if (metrics.window_closed) {
             capture_session_.reset();
+          }
+          return;
+        }
+
+        if (method == "startGenerationPreview") {
+          if (!capture_session_) {
+            result->Error("capture_not_started",
+                          "Inicia una captura antes de generar frames.");
+            return;
+          }
+
+          std::string error;
+          if (!capture_session_->StartGenerationPreview(&error)) {
+            result->Error("generation_preview_failed", error);
+            return;
+          }
+
+          result->Success(flutter::EncodableValue(
+              ToEncodableMap(capture_session_->GetMetrics())));
+          return;
+        }
+
+        if (method == "stopGenerationPreview") {
+          if (capture_session_) {
+            capture_session_->StopGenerationPreview();
+            result->Success(flutter::EncodableValue(
+                ToEncodableMap(capture_session_->GetMetrics())));
+          } else {
+            result->Error("capture_not_started",
+                          "No hay una captura activa.");
           }
           return;
         }

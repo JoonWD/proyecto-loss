@@ -14,6 +14,8 @@
 #include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
 #include <winrt/base.h>
 
+#include "win32_window.h"
+
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -164,6 +166,56 @@ void main(uint3 thread_id : SV_DispatchThreadID) {
 }
 )";
 
+constexpr char kGenerationPreviewShader[] = R"(
+cbuffer GenerationParameters : register(b0) {
+  float2 FrameSize;
+  float Alpha;
+  float Padding;
+};
+
+Texture2D<float4> PreviousFrame : register(t0);
+Texture2D<float4> CurrentFrame : register(t1);
+Texture2D<float4> MotionField : register(t2);
+SamplerState LinearClamp : register(s0);
+
+struct VertexOutput {
+  float4 position : SV_POSITION;
+  float2 uv : TEXCOORD0;
+};
+
+VertexOutput VertexMain(uint vertex_id : SV_VertexID) {
+  const float2 positions[3] = {
+      float2(-1.0, -1.0), float2(-1.0, 3.0), float2(3.0, -1.0),
+  };
+  const float2 coordinates[3] = {
+      float2(0.0, 1.0), float2(0.0, -1.0), float2(2.0, 1.0),
+  };
+
+  VertexOutput output;
+  output.position = float4(positions[vertex_id], 0.0, 1.0);
+  output.uv = coordinates[vertex_id];
+  return output;
+}
+
+float4 PixelMain(VertexOutput input) : SV_TARGET {
+  const float2 uv = saturate(input.uv);
+  const uint2 pixel = min(uint2(uv * FrameSize), uint2(FrameSize) - 1);
+  const float4 motion = MotionField.Load(int3(pixel / 16, 0));
+  const float2 displacement = motion.xy / FrameSize;
+  const float4 previous = PreviousFrame.SampleLevel(
+      LinearClamp, uv - Alpha * displacement, 0.0);
+  const float4 current = CurrentFrame.SampleLevel(
+      LinearClamp, uv + (1.0 - Alpha) * displacement, 0.0);
+  const float4 blended = lerp(
+      PreviousFrame.SampleLevel(LinearClamp, uv, 0.0),
+      CurrentFrame.SampleLevel(LinearClamp, uv, 0.0), Alpha);
+  const float confidence = smoothstep(0.05, 0.25, motion.z);
+  const float error_weight = 1.0 - smoothstep(0.15, 0.35, motion.w);
+  return lerp(blended, lerp(previous, current, Alpha),
+              confidence * error_weight);
+}
+)";
+
 struct CaptureDevice {
   direct3d::IDirect3DDevice winrt_device{nullptr};
   Microsoft::WRL::ComPtr<ID3D11Device> d3d_device;
@@ -188,6 +240,243 @@ struct GpuTimingMetrics {
   double motion_ms = 0;
   unsigned long long samples = 0;
 };
+
+struct GenerationPreview {
+  std::unique_ptr<Win32Window> window;
+  Microsoft::WRL::ComPtr<IDXGISwapChain1> swap_chain;
+  Microsoft::WRL::ComPtr<ID3D11RenderTargetView> render_target;
+  Microsoft::WRL::ComPtr<ID3D11VertexShader> vertex_shader;
+  Microsoft::WRL::ComPtr<ID3D11PixelShader> pixel_shader;
+  Microsoft::WRL::ComPtr<ID3D11Buffer> parameters;
+  Microsoft::WRL::ComPtr<ID3D11SamplerState> sampler;
+  UINT output_width = 0;
+  UINT output_height = 0;
+  bool running = false;
+  unsigned long long generated_frames = 0;
+  unsigned long long presented_frames = 0;
+  double frames_per_second = 0;
+  double cpu_ms = 0;
+  std::deque<std::chrono::steady_clock::time_point> present_times;
+  std::string error;
+};
+
+struct GenerationParameters {
+  float frame_width;
+  float frame_height;
+  float alpha;
+  float padding;
+};
+
+void ReleaseGenerationPreview(GenerationPreview& preview) {
+  preview.running = false;
+  preview.swap_chain.Reset();
+  preview.render_target.Reset();
+  preview.vertex_shader.Reset();
+  preview.pixel_shader.Reset();
+  preview.parameters.Reset();
+  preview.sampler.Reset();
+  if (preview.window) {
+    preview.window->Destroy();
+    preview.window.reset();
+  }
+}
+
+bool CreateGenerationPreview(ID3D11Device* device, int frame_width,
+                             int frame_height, GenerationPreview& preview,
+                             std::string* error) {
+  ReleaseGenerationPreview(preview);
+  preview.error.clear();
+  preview.generated_frames = 0;
+  preview.presented_frames = 0;
+  preview.frames_per_second = 0;
+  preview.cpu_ms = 0;
+  preview.present_times.clear();
+
+  preview.window = std::make_unique<Win32Window>();
+  if (!preview.window->Create(
+          L"FPSvideo - Generación experimental",
+          Win32Window::Point(100, 100),
+          Win32Window::Size(static_cast<unsigned int>(frame_width),
+                            static_cast<unsigned int>(frame_height)))) {
+    preview.error = "No se pudo crear la ventana de generación.";
+    *error = preview.error;
+    ReleaseGenerationPreview(preview);
+    return false;
+  }
+  preview.window->Show();
+
+  const RECT client_area = preview.window->GetClientArea();
+  preview.output_width =
+      static_cast<UINT>(client_area.right - client_area.left);
+  preview.output_height =
+      static_cast<UINT>(client_area.bottom - client_area.top);
+  if (preview.output_width == 0 || preview.output_height == 0) {
+    preview.error = "La ventana de generación no tiene un área visible.";
+    *error = preview.error;
+    ReleaseGenerationPreview(preview);
+    return false;
+  }
+
+  Microsoft::WRL::ComPtr<IDXGIDevice> dxgi_device;
+  HRESULT result = device->QueryInterface(IID_PPV_ARGS(&dxgi_device));
+  Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
+  if (SUCCEEDED(result)) {
+    result = dxgi_device->GetAdapter(&adapter);
+  }
+  Microsoft::WRL::ComPtr<IDXGIFactory2> factory;
+  if (SUCCEEDED(result)) {
+    result = adapter->GetParent(IID_PPV_ARGS(&factory));
+  }
+
+  DXGI_SWAP_CHAIN_DESC1 swap_chain_description{};
+  swap_chain_description.Width = preview.output_width;
+  swap_chain_description.Height = preview.output_height;
+  swap_chain_description.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+  swap_chain_description.SampleDesc.Count = 1;
+  swap_chain_description.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+  swap_chain_description.BufferCount = 2;
+  swap_chain_description.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+  swap_chain_description.Scaling = DXGI_SCALING_STRETCH;
+  swap_chain_description.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+  if (SUCCEEDED(result)) {
+    result = factory->CreateSwapChainForHwnd(
+        device, preview.window->GetHandle(), &swap_chain_description, nullptr,
+        nullptr, &preview.swap_chain);
+  }
+  if (SUCCEEDED(result)) {
+    result = factory->MakeWindowAssociation(
+        preview.window->GetHandle(), DXGI_MWA_NO_ALT_ENTER);
+  }
+
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> back_buffer;
+  if (SUCCEEDED(result)) {
+    result = preview.swap_chain->GetBuffer(0, IID_PPV_ARGS(&back_buffer));
+  }
+  if (SUCCEEDED(result)) {
+    result = device->CreateRenderTargetView(
+        back_buffer.Get(), nullptr, &preview.render_target);
+  }
+
+  Microsoft::WRL::ComPtr<ID3DBlob> vertex_bytecode;
+  if (SUCCEEDED(result)) {
+    result = D3DCompile(
+        kGenerationPreviewShader, sizeof(kGenerationPreviewShader) - 1,
+        "generation_preview.hlsl", nullptr, nullptr, "VertexMain", "vs_5_0",
+        D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
+        &vertex_bytecode, nullptr);
+  }
+  if (SUCCEEDED(result)) {
+    result = device->CreateVertexShader(
+        vertex_bytecode->GetBufferPointer(), vertex_bytecode->GetBufferSize(),
+        nullptr, &preview.vertex_shader);
+  }
+
+  Microsoft::WRL::ComPtr<ID3DBlob> pixel_bytecode;
+  if (SUCCEEDED(result)) {
+    result = D3DCompile(
+        kGenerationPreviewShader, sizeof(kGenerationPreviewShader) - 1,
+        "generation_preview.hlsl", nullptr, nullptr, "PixelMain", "ps_5_0",
+        D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
+        &pixel_bytecode, nullptr);
+  }
+  if (SUCCEEDED(result)) {
+    result = device->CreatePixelShader(
+        pixel_bytecode->GetBufferPointer(), pixel_bytecode->GetBufferSize(),
+        nullptr, &preview.pixel_shader);
+  }
+
+  D3D11_BUFFER_DESC parameter_description{};
+  parameter_description.ByteWidth =
+      static_cast<UINT>(sizeof(GenerationParameters));
+  parameter_description.Usage = D3D11_USAGE_DEFAULT;
+  parameter_description.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+  if (SUCCEEDED(result)) {
+    result =
+        device->CreateBuffer(&parameter_description, nullptr, &preview.parameters);
+  }
+
+  D3D11_SAMPLER_DESC sampler_description{};
+  sampler_description.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+  sampler_description.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+  sampler_description.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+  sampler_description.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+  sampler_description.MaxLOD = D3D11_FLOAT32_MAX;
+  if (SUCCEEDED(result)) {
+    result =
+        device->CreateSamplerState(&sampler_description, &preview.sampler);
+  }
+
+  if (FAILED(result)) {
+    preview.error = "No se pudo preparar la salida D3D11 de generación.";
+    *error = preview.error;
+    ReleaseGenerationPreview(preview);
+    return false;
+  }
+
+  preview.running = true;
+  return true;
+}
+
+HRESULT PresentGenerationFrame(ID3D11DeviceContext* context,
+                               GenerationPreview& preview,
+                               ID3D11ShaderResourceView* previous_frame,
+                               ID3D11ShaderResourceView* current_frame,
+                               ID3D11ShaderResourceView* motion_field,
+                               int frame_width, int frame_height, float alpha) {
+  const GenerationParameters parameters{
+      static_cast<float>(frame_width), static_cast<float>(frame_height), alpha,
+      0.0f};
+  context->UpdateSubresource(preview.parameters.Get(), 0, nullptr, &parameters,
+                             0, 0);
+
+  const D3D11_VIEWPORT viewport{
+      0.0f,
+      0.0f,
+      static_cast<float>(preview.output_width),
+      static_cast<float>(preview.output_height),
+      0.0f,
+      1.0f,
+  };
+  context->OMSetRenderTargets(1, preview.render_target.GetAddressOf(), nullptr);
+  context->RSSetViewports(1, &viewport);
+  context->IASetInputLayout(nullptr);
+  context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+  context->VSSetShader(preview.vertex_shader.Get(), nullptr, 0);
+  context->PSSetShader(preview.pixel_shader.Get(), nullptr, 0);
+  ID3D11Buffer* parameter_buffers[] = {preview.parameters.Get()};
+  context->PSSetConstantBuffers(0, 1, parameter_buffers);
+  ID3D11SamplerState* samplers[] = {preview.sampler.Get()};
+  context->PSSetSamplers(0, 1, samplers);
+  ID3D11ShaderResourceView* inputs[] = {
+      previous_frame, current_frame, motion_field,
+  };
+  context->PSSetShaderResources(0, 3, inputs);
+  context->Draw(3, 0);
+
+  ID3D11ShaderResourceView* null_inputs[] = {nullptr, nullptr, nullptr};
+  context->PSSetShaderResources(0, 3, null_inputs);
+  context->OMSetRenderTargets(0, nullptr, nullptr);
+  const HRESULT result = preview.swap_chain->Present(1, 0);
+  if (SUCCEEDED(result)) {
+    ++preview.presented_frames;
+    const auto presented_at = std::chrono::steady_clock::now();
+    preview.present_times.push_back(presented_at);
+    while (!preview.present_times.empty() &&
+           presented_at - preview.present_times.front() > kFrameRateWindow) {
+      preview.present_times.pop_front();
+    }
+    if (preview.present_times.size() > 1) {
+      const auto duration = std::chrono::duration<double>(
+          preview.present_times.back() - preview.present_times.front());
+      if (duration.count() > 0) {
+        preview.frames_per_second =
+            static_cast<double>(preview.present_times.size() - 1) /
+            duration.count();
+      }
+    }
+  }
+  return result;
+}
 
 bool CreateGpuTimingQueries(ID3D11Device* device, GpuTimingQueries& queries) {
   D3D11_QUERY_DESC description{};
@@ -368,6 +657,7 @@ struct WindowCaptureSession::State {
   GpuTimingQueries gpu_timing_queries;
   GpuTimingMetrics gpu_timing_metrics;
   std::string gpu_timing_error;
+  GenerationPreview generation_preview;
   double capture_cpu_ms = 0;
   unsigned long long capture_cpu_samples = 0;
   int width = 0;
@@ -784,6 +1074,42 @@ WindowCaptureSession::WindowCaptureSession(HWND window)
               if (difference_dispatched && motion_dispatched) {
                 state->gpu_pipeline_error.clear();
               }
+              if (state->generation_preview.running &&
+                  difference_dispatched && motion_dispatched) {
+                const auto preview_started_at =
+                    std::chrono::steady_clock::now();
+                ID3D11ShaderResourceView* previous_frame =
+                    state->gpu_frame_views[1 - write_index].Get();
+                ID3D11ShaderResourceView* current_frame =
+                    state->gpu_frame_views[write_index].Get();
+                const HRESULT previous_result = PresentGenerationFrame(
+                    state->context.Get(), state->generation_preview,
+                    previous_frame, current_frame,
+                    state->motion_field_view.Get(),
+                    static_cast<int>(processing_description.Width),
+                    static_cast<int>(processing_description.Height), 0.0f);
+                HRESULT generated_result = previous_result;
+                if (SUCCEEDED(previous_result)) {
+                  generated_result = PresentGenerationFrame(
+                      state->context.Get(), state->generation_preview,
+                      previous_frame, current_frame,
+                      state->motion_field_view.Get(),
+                      static_cast<int>(processing_description.Width),
+                      static_cast<int>(processing_description.Height), 0.5f);
+                }
+                if (SUCCEEDED(generated_result)) {
+                  ++state->generation_preview.generated_frames;
+                } else {
+                  state->generation_preview.running = false;
+                  state->generation_preview.error =
+                      "La ventana de generación dejó de presentar frames.";
+                }
+                state->generation_preview.cpu_ms =
+                    std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() -
+                        preview_started_at)
+                        .count();
+              }
               if (measure_gpu_work && difference_dispatched &&
                   motion_dispatched) {
                 state->context->End(
@@ -844,6 +1170,7 @@ void WindowCaptureSession::Stop() {
     state_->motion_field_uav.Reset();
     state_->gpu_frames_ready = 0;
     state_->gpu_motion_field_ready = false;
+    ReleaseGenerationPreview(state_->generation_preview);
   }
 
   if (frame_pool_) {
@@ -864,6 +1191,33 @@ void WindowCaptureSession::Stop() {
   item_ = nullptr;
 }
 
+bool WindowCaptureSession::StartGenerationPreview(std::string* error) {
+  std::lock_guard<std::mutex> lock(state_->mutex);
+  if (!state_->running) {
+    *error = "Inicia la captura antes de abrir la prueba de generación.";
+    return false;
+  }
+  if (state_->gpu_resource_width <= 0 || state_->gpu_resource_height <= 0) {
+    *error = "La captura aún no ha recibido un frame para generar.";
+    return false;
+  }
+  if (!state_->temporal_difference_shader ||
+      !state_->motion_estimation_shader ||
+      !state_->motion_field_view || !state_->motion_field_uav) {
+    *error = "No están disponibles los shaders de generación de movimiento.";
+    return false;
+  }
+
+  return CreateGenerationPreview(
+      state_->d3d_device.Get(), state_->gpu_resource_width,
+      state_->gpu_resource_height, state_->generation_preview, error);
+}
+
+void WindowCaptureSession::StopGenerationPreview() {
+  std::lock_guard<std::mutex> lock(state_->mutex);
+  ReleaseGenerationPreview(state_->generation_preview);
+}
+
 WindowCaptureMetrics WindowCaptureSession::GetMetrics() const {
   std::lock_guard<std::mutex> lock(state_->mutex);
   const auto now = std::chrono::steady_clock::now();
@@ -871,6 +1225,24 @@ WindowCaptureMetrics WindowCaptureSession::GetMetrics() const {
          now - state_->recent_frames.front().received_at >
              kFrameRateWindow) {
     state_->recent_frames.pop_front();
+  }
+  while (!state_->generation_preview.present_times.empty() &&
+         now - state_->generation_preview.present_times.front() >
+             kFrameRateWindow) {
+    state_->generation_preview.present_times.pop_front();
+  }
+  if (state_->generation_preview.present_times.size() > 1) {
+    const auto output_duration = std::chrono::duration<double>(
+        state_->generation_preview.present_times.back() -
+        state_->generation_preview.present_times.front());
+    state_->generation_preview.frames_per_second =
+        output_duration.count() > 0
+            ? static_cast<double>(
+                  state_->generation_preview.present_times.size() - 1) /
+                  output_duration.count()
+            : 0;
+  } else {
+    state_->generation_preview.frames_per_second = 0;
   }
 
   double frames_per_second = 0;
@@ -903,6 +1275,12 @@ WindowCaptureMetrics WindowCaptureSession::GetMetrics() const {
       state_->gpu_timing_error,
       state_->capture_cpu_ms,
       state_->capture_cpu_samples,
+      state_->generation_preview.running,
+      state_->generation_preview.generated_frames,
+      state_->generation_preview.presented_frames,
+      state_->generation_preview.frames_per_second,
+      state_->generation_preview.cpu_ms,
+      state_->generation_preview.error,
       state_->gpu_pipeline_error,
   };
 }

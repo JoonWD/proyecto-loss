@@ -37,7 +37,7 @@ void main() {
     expect(find.text('Añadir'), findsOneWidget);
     expect(find.text('EN DESARROLLO'), findsOneWidget);
     expect(
-      find.textContaining('compara fotogramas consecutivos en GPU'),
+      find.textContaining('sintetiza un fotograma intermedio en GPU'),
       findsOneWidget,
     );
     expect(find.text('0'), findsNothing);
@@ -213,6 +213,7 @@ void main() {
     WidgetTester tester,
   ) async {
     var statusRequests = 0;
+    var generationPreviewRunning = false;
     await tester.pumpWidget(
       MaterialApp(
         home: GenerationHomePage(
@@ -237,6 +238,33 @@ void main() {
           ),
           readWindowCaptureStatus: () async {
             statusRequests++;
+            return WindowCaptureMetrics(
+              running: true,
+              windowClosed: false,
+              framesCaptured: 72,
+              framesPerSecond: 144,
+              width: 2560,
+              height: 1440,
+              gpuFramesQueued: 72,
+              gpuComparisons: 70,
+              gpuMotionEstimates: 69,
+              gpuFramePairReady: true,
+              gpuMotionFieldReady: true,
+              gpuCopyMs: 0.12,
+              gpuDifferenceMs: 0.21,
+              gpuMotionMs: 1.34,
+              gpuTimingSamples: 64,
+              captureCpuMs: 1.56,
+              captureCpuSamples: 64,
+              generationPreviewRunning: generationPreviewRunning,
+              generatedFrames: generationPreviewRunning ? 36 : 0,
+              presentedFrames: generationPreviewRunning ? 72 : 0,
+              generationFramesPerSecond: generationPreviewRunning ? 48 : 0,
+              generationCpuMs: generationPreviewRunning ? 2.4 : 0,
+            );
+          },
+          startGenerationPreview: () async {
+            generationPreviewRunning = true;
             return const WindowCaptureMetrics(
               running: true,
               windowClosed: false,
@@ -255,6 +283,22 @@ void main() {
               gpuTimingSamples: 64,
               captureCpuMs: 1.56,
               captureCpuSamples: 64,
+              generationPreviewRunning: true,
+              generatedFrames: 36,
+              presentedFrames: 72,
+              generationFramesPerSecond: 48,
+              generationCpuMs: 2.4,
+            );
+          },
+          stopGenerationPreview: () async {
+            generationPreviewRunning = false;
+            return const WindowCaptureMetrics(
+              running: true,
+              windowClosed: false,
+              framesCaptured: 72,
+              framesPerSecond: 144,
+              width: 2560,
+              height: 1440,
             );
           },
           stopWindowCapture: () async {},
@@ -307,6 +351,27 @@ void main() {
     expect(find.text('FOTOGRAMAS CAPTURADOS'), findsNothing);
     final trend = tester.widget<FpsTrendChart>(find.byType(FpsTrendChart));
     expect(trend.points.length, greaterThan(1));
+
+    await tester.ensureVisible(find.text('Probar generación'));
+    await tester.tap(find.text('Probar generación'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Detener generación'), findsOneWidget);
+    expect(
+      find.text('Intermedios generados: 36 · frames presentados: 72'),
+      findsOneWidget,
+    );
+    expect(
+      find.textContaining(
+        'FPS de salida cuenta llamadas Present exitosas',
+      ),
+      findsOneWidget,
+    );
+    expect(find.text('48 FPS'), findsOneWidget);
+
+    await tester.tap(find.text('Detener generación'));
+    await tester.pumpAndSettle();
+    expect(find.text('Probar generación'), findsOneWidget);
   });
 
   test('parses GPU staging metrics from native capture status', () {
@@ -329,6 +394,12 @@ void main() {
       'gpuTimingError': null,
       'captureCpuMs': 1.56,
       'captureCpuSamples': 64,
+      'generationPreviewRunning': true,
+      'generatedFrames': 12,
+      'presentedFrames': 24,
+      'generationFramesPerSecond': 48,
+      'generationCpuMs': 2.4,
+      'generationError': null,
       'gpuPipelineError': null,
     });
 
@@ -344,6 +415,12 @@ void main() {
     expect(metrics.gpuTimingError, isNull);
     expect(metrics.captureCpuMs, 1.56);
     expect(metrics.captureCpuSamples, 64);
+    expect(metrics.generationPreviewRunning, isTrue);
+    expect(metrics.generatedFrames, 12);
+    expect(metrics.presentedFrames, 24);
+    expect(metrics.generationFramesPerSecond, 48);
+    expect(metrics.generationCpuMs, 2.4);
+    expect(metrics.generationError, isNull);
     expect(metrics.gpuPipelineError, isNull);
   });
 

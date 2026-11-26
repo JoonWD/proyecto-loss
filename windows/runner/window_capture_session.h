@@ -30,6 +30,12 @@ struct WindowCaptureMetrics {
   std::string gpu_timing_error;
   double capture_cpu_ms;
   unsigned long long capture_cpu_samples;
+  bool generation_preview_running;
+  unsigned long long generated_frames;
+  unsigned long long presented_frames;
+  double generation_frames_per_second;
+  double generation_cpu_ms;
+  std::string generation_error;
   std::string gpu_pipeline_error;
 };
 
@@ -42,6 +48,8 @@ class WindowCaptureSession {
   WindowCaptureSession& operator=(const WindowCaptureSession&) = delete;
 
   void Stop();
+  bool StartGenerationPreview(std::string* error);
+  void StopGenerationPreview();
   WindowCaptureMetrics GetMetrics() const;
 
  private:
