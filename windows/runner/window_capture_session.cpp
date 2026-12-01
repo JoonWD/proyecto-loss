@@ -20,6 +20,7 @@
 #include <array>
 #include <chrono>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <string>
 
@@ -241,8 +242,50 @@ struct GpuTimingMetrics {
   unsigned long long samples = 0;
 };
 
+class GenerationPreviewWindow final : public Win32Window {
+ public:
+  explicit GenerationPreviewWindow(std::function<void()> on_back)
+      : on_back_(std::move(on_back)) {}
+
+ protected:
+  bool OnCreate() override {
+    back_button_ = CreateWindowW(
+        L"BUTTON", L"Volver", WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, 20, 20,
+        112, 40, GetHandle(),
+        reinterpret_cast<HMENU>(static_cast<INT_PTR>(kBackButtonId)),
+        GetModuleHandle(nullptr), nullptr);
+    return back_button_ != nullptr;
+  }
+
+  LRESULT MessageHandler(HWND window, UINT message, WPARAM wparam,
+                         LPARAM lparam) noexcept override {
+    if (message == WM_COMMAND && LOWORD(wparam) == kBackButtonId &&
+        HIWORD(wparam) == BN_CLICKED) {
+      if (on_back_) {
+        on_back_();
+      }
+      ShowWindow(window, SW_HIDE);
+      return 0;
+    }
+
+    if (message == WM_SIZE && back_button_) {
+      const bool maximized = wparam == SIZE_MAXIMIZED;
+      ShowWindow(back_button_, maximized ? SW_SHOW : SW_HIDE);
+      SetWindowPos(back_button_, nullptr, 20, 20, 112, 40,
+                   SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+
+    return Win32Window::MessageHandler(window, message, wparam, lparam);
+  }
+
+ private:
+  static constexpr int kBackButtonId = 1001;
+  std::function<void()> on_back_;
+  HWND back_button_ = nullptr;
+};
+
 struct GenerationPreview {
-  std::unique_ptr<Win32Window> window;
+  std::unique_ptr<GenerationPreviewWindow> window;
   Microsoft::WRL::ComPtr<IDXGISwapChain1> swap_chain;
   Microsoft::WRL::ComPtr<ID3D11RenderTargetView> render_target;
   Microsoft::WRL::ComPtr<ID3D11VertexShader> vertex_shader;
@@ -267,7 +310,7 @@ struct GenerationParameters {
   float padding;
 };
 
-void ReleaseGenerationPreview(GenerationPreview& preview) {
+void ReleaseGenerationResources(GenerationPreview& preview) {
   preview.running = false;
   preview.swap_chain.Reset();
   preview.render_target.Reset();
@@ -275,6 +318,10 @@ void ReleaseGenerationPreview(GenerationPreview& preview) {
   preview.pixel_shader.Reset();
   preview.parameters.Reset();
   preview.sampler.Reset();
+}
+
+void ReleaseGenerationPreview(GenerationPreview& preview) {
+  ReleaseGenerationResources(preview);
   if (preview.window) {
     preview.window->Destroy();
     preview.window.reset();
@@ -283,7 +330,8 @@ void ReleaseGenerationPreview(GenerationPreview& preview) {
 
 bool CreateGenerationPreview(ID3D11Device* device, int frame_width,
                              int frame_height, GenerationPreview& preview,
-                             std::string* error) {
+                             std::string* error,
+                             std::function<void()> on_back) {
   ReleaseGenerationPreview(preview);
   preview.error.clear();
   preview.generated_frames = 0;
@@ -292,7 +340,8 @@ bool CreateGenerationPreview(ID3D11Device* device, int frame_width,
   preview.cpu_ms = 0;
   preview.present_times.clear();
 
-  preview.window = std::make_unique<Win32Window>();
+  preview.window = std::make_unique<GenerationPreviewWindow>(
+      std::move(on_back));
   if (!preview.window->Create(
           L"FPSvideo - Generación experimental",
           Win32Window::Point(100, 100),
@@ -1208,9 +1257,13 @@ bool WindowCaptureSession::StartGenerationPreview(std::string* error) {
     return false;
   }
 
+  const auto state = state_;
   return CreateGenerationPreview(
-      state_->d3d_device.Get(), state_->gpu_resource_width,
-      state_->gpu_resource_height, state_->generation_preview, error);
+      state->d3d_device.Get(), state->gpu_resource_width,
+      state->gpu_resource_height, state->generation_preview, error, [state] {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        ReleaseGenerationResources(state->generation_preview);
+      });
 }
 
 void WindowCaptureSession::StopGenerationPreview() {

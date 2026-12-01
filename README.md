@@ -78,11 +78,10 @@ GPU de `CopyResource` y de los pases de diferencia y movimiento. Usa marcas de
 tiempo D3D11 sin espera activa ni lectura de píxeles a CPU; las consultas que
 aún no están listas se recogen en un fotograma posterior. Son tiempos de GPU
 del trabajo enviado por la captura, no el tiempo de CPU ni el coste de presentar
-una imagen. También se muestra el tiempo de CPU por fotograma desde que WGC
-entrega el frame hasta que se encolan las operaciones; incluye la preparación
-de recursos si hace falta, pero no el tiempo de ejecución de GPU. Compáralos
-con el benchmark sintético para observar el impacto de los fotogramas reales,
-sin interpretarlos como FPS generados.
+una imagen. También se muestra el tiempo de CPU por callback de WGC; con la
+generación activa puede incluir la espera de las llamadas `Present(1, 0)`.
+Compáralos con el benchmark sintético con cautela y no los interpretes como
+latencia completa de extremo a extremo.
 
 ## Generación experimental de fotogramas
 
@@ -102,6 +101,8 @@ especial con oclusiones, movimiento rápido o cambios de escena. **FPS de
 salida** cuenta llamadas `Present` exitosas; no mide refrescos únicos
 confirmados en el monitor ni demuestra por sí solo la calidad percibida. Este
 prototipo no integra FSR ni DLSS y todavía no es una solución de uso general.
+Al maximizar la ventana de salida aparece **Volver**; el botón cierra esa vista
+y retorna al panel de FPSvideo mientras la captura sigue activa.
 
 ## Otras plataformas
 
