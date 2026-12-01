@@ -728,6 +728,8 @@ struct GenerationPreview {
 };
 
 constexpr size_t kGenerationSnapshotCount = 2;
+constexpr UINT kGenerationSwapChainFlags =
+    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
 
 struct GenerationFrameSnapshot {
   Microsoft::WRL::ComPtr<ID3D11Texture2D> previous_frame;
@@ -921,6 +923,7 @@ bool CreateGenerationPreview(ID3D11Device* device, int frame_width,
   swap_chain_description.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
   swap_chain_description.Scaling = DXGI_SCALING_STRETCH;
   swap_chain_description.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+  swap_chain_description.Flags = kGenerationSwapChainFlags;
   if (SUCCEEDED(result)) {
     result = factory->CreateSwapChainForHwnd(
         device, preview.window->GetHandle(), &swap_chain_description, nullptr,
@@ -1075,7 +1078,7 @@ HRESULT ResizeGenerationPreview(ID3D11Device* device,
 
   preview.render_target.Reset();
   HRESULT result = preview.swap_chain->ResizeBuffers(
-      0, width, height, DXGI_FORMAT_UNKNOWN, 0);
+      0, width, height, DXGI_FORMAT_UNKNOWN, kGenerationSwapChainFlags);
   Microsoft::WRL::ComPtr<ID3D11Texture2D> back_buffer;
   if (SUCCEEDED(result)) {
     result = preview.swap_chain->GetBuffer(0, IID_PPV_ARGS(&back_buffer));
