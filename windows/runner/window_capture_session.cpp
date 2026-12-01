@@ -59,11 +59,14 @@ void main(uint3 thread_id : SV_DispatchThreadID) {
 constexpr char kMotionEstimationShader[] = R"(
 cbuffer MotionParameters : register(b0) {
   uint BlockSize;
-  uint3 Padding;
+  uint SearchRadius;
+  uint CoarseBlockSize;
+  uint Padding;
 };
 
 Texture2D<float4> PreviousFrame : register(t0);
 Texture2D<float4> CurrentFrame : register(t1);
+Texture2D<float4> CoarseMotionField : register(t2);
 RWTexture2D<float4> MotionField : register(u0);
 
 float Luminance(float3 color) {
@@ -166,12 +169,24 @@ void main(uint3 thread_id : SV_DispatchThreadID) {
   float best_cost = 1.0e6;
   float second_best_cost = 1.0e6;
   int2 best_displacement = int2(0, 0);
+  int2 search_center = int2(0, 0);
+  float4 coarse_motion = 0.0;
+  if (CoarseBlockSize > 0) {
+    uint coarse_width;
+    uint coarse_height;
+    CoarseMotionField.GetDimensions(coarse_width, coarse_height);
+    const uint2 coarse_cell =
+        min(block_origin / CoarseBlockSize,
+            uint2(coarse_width - 1, coarse_height - 1));
+    coarse_motion = CoarseMotionField.Load(int3(coarse_cell, 0));
+    search_center = int2(round(coarse_motion.xy));
+  }
 
   [loop]
-  for (int y = -8; y <= 8; ++y) {
+  for (int y = -(int)SearchRadius; y <= (int)SearchRadius; ++y) {
     [loop]
-    for (int x = -8; x <= 8; ++x) {
-      const int2 displacement = int2(x, y);
+    for (int x = -(int)SearchRadius; x <= (int)SearchRadius; ++x) {
+      const int2 displacement = search_center + int2(x, y);
       const float cost =
           BlockSad(block_origin, displacement, width, height,
                    current_luminance, valid_samples, sample_count);
@@ -182,9 +197,16 @@ void main(uint3 thread_id : SV_DispatchThreadID) {
 
   const float confidence =
       saturate((second_best_cost - best_cost) / max(second_best_cost, 1.0e-5));
+  const float final_confidence =
+      CoarseBlockSize > 0 ? min(confidence, coarse_motion.z) : confidence;
+  const float final_error =
+      CoarseBlockSize > 0
+          ? max(max(best_cost, coarse_motion.w),
+                coarse_motion.z < 0.25 ? 0.2 : 0.0)
+          : best_cost;
   // The displacement maps a point in the previous frame to the current frame.
   MotionField[thread_id.xy] =
-      float4(float2(best_displacement), confidence, best_cost);
+      float4(float2(best_displacement), final_confidence, final_error);
 }
 )";
 
@@ -704,6 +726,14 @@ struct GenerationPreview {
   std::string error;
 };
 
+constexpr size_t kGenerationSnapshotCount = 2;
+
+struct GenerationFrameSnapshot {
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> previous_frame;
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> current_frame;
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> motion_field;
+};
+
 struct GenerationParameters {
   float frame_width;
   float frame_height;
@@ -713,7 +743,9 @@ struct GenerationParameters {
 
 struct MotionEstimationParameters {
   UINT block_size;
-  UINT padding[3];
+  UINT search_radius;
+  UINT coarse_block_size;
+  UINT padding;
 };
 
 HRESULT CreateMotionFieldResources(
@@ -753,6 +785,45 @@ HRESULT CreateMotionFieldResources(
     motion_field_uav.Reset();
   }
   return result;
+}
+
+HRESULT CreateSnapshotTexture(
+    ID3D11Device* device, ID3D11Texture2D* source,
+    Microsoft::WRL::ComPtr<ID3D11Texture2D>& snapshot) {
+  D3D11_TEXTURE2D_DESC description{};
+  source->GetDesc(&description);
+  description.Usage = D3D11_USAGE_DEFAULT;
+  description.BindFlags = 0;
+  description.CPUAccessFlags = 0;
+  description.MiscFlags = 0;
+  return device->CreateTexture2D(&description, nullptr, &snapshot);
+}
+
+HRESULT CreateGenerationFrameSnapshots(
+    ID3D11Device* device, ID3D11Texture2D* previous_frame,
+    ID3D11Texture2D* current_frame, ID3D11Texture2D* motion_field,
+    std::array<GenerationFrameSnapshot, kGenerationSnapshotCount>& snapshots) {
+  for (auto& snapshot : snapshots) {
+    HRESULT result = CreateSnapshotTexture(device, previous_frame,
+                                           snapshot.previous_frame);
+    if (SUCCEEDED(result)) {
+      result = CreateSnapshotTexture(device, current_frame,
+                                     snapshot.current_frame);
+    }
+    if (SUCCEEDED(result)) {
+      result = CreateSnapshotTexture(device, motion_field,
+                                     snapshot.motion_field);
+    }
+    if (FAILED(result)) {
+      for (auto& created_snapshot : snapshots) {
+        created_snapshot.previous_frame.Reset();
+        created_snapshot.current_frame.Reset();
+        created_snapshot.motion_field.Reset();
+      }
+      return result;
+    }
+  }
+  return S_OK;
 }
 
 void ReleaseGenerationResources(GenerationPreview& preview) {
@@ -1252,7 +1323,10 @@ struct WindowCaptureSession::State {
   std::condition_variable generation_condition;
   std::thread generation_thread;
   bool generation_thread_stop = false;
-  unsigned long long generation_frame_version = 0;
+  std::array<GenerationFrameSnapshot, kGenerationSnapshotCount>
+      generation_snapshots;
+  std::deque<size_t> pending_generation_frames;
+  size_t next_generation_snapshot = 0;
   bool running = false;
   bool window_closed = false;
   unsigned long long frames_captured = 0;
@@ -1272,6 +1346,7 @@ struct WindowCaptureSession::State {
   int gpu_resource_width = 0;
   int gpu_resource_height = 0;
   UINT motion_block_size = 16;
+  bool ultra_motion_enabled = false;
   DXGI_FORMAT gpu_resource_format = DXGI_FORMAT_UNKNOWN;
   bool gpu_resource_setup_attempted = false;
   size_t next_gpu_texture_index = 0;
@@ -1287,6 +1362,12 @@ struct WindowCaptureSession::State {
   Microsoft::WRL::ComPtr<ID3D11Texture2D> motion_field_texture;
   Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> motion_field_view;
   Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> motion_field_uav;
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> coarse_motion_field_texture;
+  Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> coarse_motion_field_view;
+  Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> coarse_motion_field_uav;
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> wide_motion_field_texture;
+  Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> wide_motion_field_view;
+  Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> wide_motion_field_uav;
   Microsoft::WRL::ComPtr<ID3D11ComputeShader> motion_estimation_shader;
   Microsoft::WRL::ComPtr<ID3D11Buffer> motion_estimation_parameters;
   std::deque<FrameSample> recent_frames;
@@ -1463,6 +1544,13 @@ WindowCaptureSession::WindowCaptureSession(HWND window)
                     static_cast<int>(processing_description.Height) ||
                 state->gpu_resource_format != processing_description.Format;
             if (resource_size_changed) {
+              state->pending_generation_frames.clear();
+              state->next_generation_snapshot = 0;
+              for (auto& snapshot : state->generation_snapshots) {
+                snapshot.previous_frame.Reset();
+                snapshot.current_frame.Reset();
+                snapshot.motion_field.Reset();
+              }
               if (state->generation_preview.running) {
                 state->generation_preview.running = false;
                 state->generation_thread_stop = true;
@@ -1484,6 +1572,12 @@ WindowCaptureSession::WindowCaptureSession(HWND window)
               state->motion_field_texture.Reset();
               state->motion_field_view.Reset();
               state->motion_field_uav.Reset();
+              state->coarse_motion_field_texture.Reset();
+              state->coarse_motion_field_view.Reset();
+              state->coarse_motion_field_uav.Reset();
+              state->wide_motion_field_texture.Reset();
+              state->wide_motion_field_view.Reset();
+              state->wide_motion_field_uav.Reset();
               HRESULT create_result = state->d3d_device->CreateTexture2D(
                   &processing_description, nullptr,
                   &state->gpu_frame_textures[0]);
@@ -1539,6 +1633,22 @@ WindowCaptureSession::WindowCaptureSession(HWND window)
                     state->motion_field_texture, state->motion_field_view,
                     state->motion_field_uav);
               }
+              if (SUCCEEDED(create_result) && state->ultra_motion_enabled) {
+                create_result = CreateMotionFieldResources(
+                    state->d3d_device.Get(), processing_description.Width,
+                    processing_description.Height, 8,
+                    state->coarse_motion_field_texture,
+                    state->coarse_motion_field_view,
+                    state->coarse_motion_field_uav);
+              }
+              if (SUCCEEDED(create_result) && state->ultra_motion_enabled) {
+                create_result = CreateMotionFieldResources(
+                    state->d3d_device.Get(), processing_description.Width,
+                    processing_description.Height, 16,
+                    state->wide_motion_field_texture,
+                    state->wide_motion_field_view,
+                    state->wide_motion_field_uav);
+              }
               if (FAILED(create_result)) {
                 state->gpu_frame_textures = {};
                 state->gpu_frame_views = {};
@@ -1547,6 +1657,12 @@ WindowCaptureSession::WindowCaptureSession(HWND window)
                 state->motion_field_texture.Reset();
                 state->motion_field_view.Reset();
                 state->motion_field_uav.Reset();
+                state->coarse_motion_field_texture.Reset();
+                state->coarse_motion_field_view.Reset();
+                state->coarse_motion_field_uav.Reset();
+                state->wide_motion_field_texture.Reset();
+                state->wide_motion_field_view.Reset();
+                state->wide_motion_field_uav.Reset();
                 state->gpu_pipeline_error =
                     "No se pudieron crear los recursos de procesamiento GPU.";
               } else if (state->temporal_difference_shader &&
@@ -1637,55 +1753,79 @@ WindowCaptureSession::WindowCaptureSession(HWND window)
                   state->motion_estimation_shader &&
                   state->motion_estimation_parameters &&
                   state->gpu_frame_views[0] && state->gpu_frame_views[1] &&
-                  state->motion_field_uav) {
-                const MotionEstimationParameters parameters{
-                    state->motion_block_size, {0, 0, 0}};
-                state->context->UpdateSubresource(
-                    state->motion_estimation_parameters.Get(), 0, nullptr,
-                    &parameters, 0, 0);
-                ID3D11Buffer* parameter_buffers[] = {
-                    state->motion_estimation_parameters.Get()};
-                state->context->CSSetConstantBuffers(0, 1, parameter_buffers);
-                ID3D11ShaderResourceView* input_views[] = {
-                    state->gpu_frame_views[1 - write_index].Get(),
-                    state->gpu_frame_views[write_index].Get(),
-                };
-                ID3D11UnorderedAccessView* output_views[] = {
-                    state->motion_field_uav.Get(),
-                };
+                  state->motion_field_uav &&
+                  (!state->ultra_motion_enabled ||
+                   (state->coarse_motion_field_view &&
+                    state->coarse_motion_field_uav &&
+                    state->wide_motion_field_view &&
+                    state->wide_motion_field_uav))) {
                 state->context->CSSetShader(
                     state->motion_estimation_shader.Get(), nullptr, 0);
-                state->context->CSSetShaderResources(0, 2, input_views);
-                state->context->CSSetUnorderedAccessViews(
-                    0, 1, output_views, nullptr);
                 if (measure_gpu_work) {
                   state->context->End(
                       state->gpu_timing_queries.motion_start.Get());
                 }
-                const UINT field_width =
-                    (processing_description.Width + state->motion_block_size -
-                     1) /
-                    state->motion_block_size;
-                const UINT field_height =
-                    (processing_description.Height + state->motion_block_size -
-                     1) /
-                    state->motion_block_size;
-                state->context->Dispatch((field_width + 7) / 8,
-                                         (field_height + 7) / 8, 1);
+                const auto dispatch_motion_pass =
+                    [&](UINT block_size, UINT search_radius,
+                        UINT coarse_block_size,
+                        ID3D11UnorderedAccessView* output_view,
+                        ID3D11ShaderResourceView* coarse_view) {
+                      const MotionEstimationParameters parameters{
+                          block_size, search_radius, coarse_block_size, 0};
+                      state->context->UpdateSubresource(
+                          state->motion_estimation_parameters.Get(), 0,
+                          nullptr, &parameters, 0, 0);
+                      ID3D11Buffer* parameter_buffers[] = {
+                          state->motion_estimation_parameters.Get()};
+                      state->context->CSSetConstantBuffers(
+                          0, 1, parameter_buffers);
+                      ID3D11ShaderResourceView* input_views[] = {
+                          state->gpu_frame_views[1 - write_index].Get(),
+                          state->gpu_frame_views[write_index].Get(),
+                          coarse_view};
+                      state->context->CSSetShaderResources(0, 3, input_views);
+                      ID3D11UnorderedAccessView* output_views[] = {
+                          output_view};
+                      state->context->CSSetUnorderedAccessViews(
+                          0, 1, output_views, nullptr);
+                      const UINT field_width =
+                          (processing_description.Width + block_size - 1) /
+                          block_size;
+                      const UINT field_height =
+                          (processing_description.Height + block_size - 1) /
+                          block_size;
+                      state->context->Dispatch((field_width + 7) / 8,
+                                                (field_height + 7) / 8, 1);
+                      ID3D11ShaderResourceView* null_input_views[] = {
+                          nullptr, nullptr, nullptr};
+                      ID3D11UnorderedAccessView* null_output_views[] = {
+                          nullptr};
+                      ID3D11Buffer* null_parameter_buffers[] = {nullptr};
+                      state->context->CSSetShaderResources(
+                          0, 3, null_input_views);
+                      state->context->CSSetUnorderedAccessViews(
+                          0, 1, null_output_views, nullptr);
+                      state->context->CSSetConstantBuffers(
+                          0, 1, null_parameter_buffers);
+                    };
+                if (state->ultra_motion_enabled) {
+                  dispatch_motion_pass(
+                      16, 8, 0, state->wide_motion_field_uav.Get(), nullptr);
+                  dispatch_motion_pass(
+                      8, 4, 16, state->coarse_motion_field_uav.Get(),
+                      state->wide_motion_field_view.Get());
+                  dispatch_motion_pass(
+                      state->motion_block_size, 2, 8,
+                      state->motion_field_uav.Get(),
+                      state->coarse_motion_field_view.Get());
+                } else {
+                  dispatch_motion_pass(state->motion_block_size, 8, 0,
+                                       state->motion_field_uav.Get(), nullptr);
+                }
                 if (measure_gpu_work) {
                   state->context->End(
                       state->gpu_timing_queries.motion_end.Get());
                 }
-                ID3D11ShaderResourceView* null_input_views[] = {
-                    nullptr, nullptr,
-                };
-                ID3D11UnorderedAccessView* null_output_views[] = {nullptr};
-                ID3D11Buffer* null_parameter_buffers[] = {nullptr};
-                state->context->CSSetShaderResources(0, 2, null_input_views);
-                state->context->CSSetUnorderedAccessViews(
-                    0, 1, null_output_views, nullptr);
-                state->context->CSSetConstantBuffers(
-                    0, 1, null_parameter_buffers);
                 state->context->CSSetShader(nullptr, nullptr, 0);
                 ++state->gpu_motion_estimates;
                 state->gpu_motion_field_ready = true;
@@ -1696,7 +1836,25 @@ WindowCaptureSession::WindowCaptureSession(HWND window)
               }
               if (state->generation_preview.running &&
                   difference_dispatched && motion_dispatched) {
-                ++state->generation_frame_version;
+                size_t snapshot_index = state->next_generation_snapshot;
+                if (state->pending_generation_frames.size() ==
+                    kGenerationSnapshotCount) {
+                  snapshot_index = state->pending_generation_frames.front();
+                  state->pending_generation_frames.pop_front();
+                }
+                state->next_generation_snapshot =
+                    (snapshot_index + 1) % kGenerationSnapshotCount;
+                auto& snapshot =
+                    state->generation_snapshots[snapshot_index];
+                state->context->CopyResource(
+                    snapshot.previous_frame.Get(),
+                    state->gpu_frame_textures[1 - write_index].Get());
+                state->context->CopyResource(
+                    snapshot.current_frame.Get(),
+                    state->gpu_frame_textures[write_index].Get());
+                state->context->CopyResource(snapshot.motion_field.Get(),
+                                             state->motion_field_texture.Get());
+                state->pending_generation_frames.push_back(snapshot_index);
                 state->generation_condition.notify_one();
               }
               if (measure_gpu_work && difference_dispatched &&
@@ -1748,7 +1906,6 @@ WindowCaptureSession::~WindowCaptureSession() { Stop(); }
 void WindowCaptureSession::RunGenerationPreviewWorker() {
   const auto state = state_;
   std::unique_lock<std::mutex> lock(state->mutex);
-  unsigned long long processed_version = 0;
   unsigned long long processed_window_size_version =
       state->generation_preview.window_size_version;
 
@@ -1756,7 +1913,7 @@ void WindowCaptureSession::RunGenerationPreviewWorker() {
     state->generation_condition.wait(lock, [&] {
       return state->generation_thread_stop ||
              (state->generation_preview.running &&
-              (state->generation_frame_version > processed_version ||
+              (!state->pending_generation_frames.empty() ||
                state->generation_preview.window_size_version >
                    processed_window_size_version));
     });
@@ -1765,9 +1922,12 @@ void WindowCaptureSession::RunGenerationPreviewWorker() {
       break;
     }
 
-    const bool has_new_frame =
-        state->generation_frame_version > processed_version;
-    processed_version = state->generation_frame_version;
+    const bool has_new_frame = !state->pending_generation_frames.empty();
+    size_t snapshot_index = 0;
+    if (has_new_frame) {
+      snapshot_index = state->pending_generation_frames.front();
+      state->pending_generation_frames.pop_front();
+    }
     processed_window_size_version =
         state->generation_preview.window_size_version;
     auto& preview = state->generation_preview;
@@ -1781,21 +1941,19 @@ void WindowCaptureSession::RunGenerationPreviewWorker() {
       preview.error = "No se pudo ajustar el tamaño de la vista previa.";
       break;
     }
-    if (!output_ready || (!has_new_frame && processed_version == 0)) {
+    if (!output_ready ||
+        (!has_new_frame && preview.presented_frames == 0)) {
       continue;
     }
 
     if (has_new_frame) {
-      const size_t current_index = 1 - state->next_gpu_texture_index;
-      const size_t previous_index = state->next_gpu_texture_index;
+      const auto& snapshot = state->generation_snapshots[snapshot_index];
       state->context->CopyResource(
-          preview.previous_frame.Get(),
-          state->gpu_frame_textures[previous_index].Get());
+          preview.previous_frame.Get(), snapshot.previous_frame.Get());
       state->context->CopyResource(
-          preview.current_frame.Get(),
-          state->gpu_frame_textures[current_index].Get());
+          preview.current_frame.Get(), snapshot.current_frame.Get());
       state->context->CopyResource(preview.motion_field.Get(),
-                                   state->motion_field_texture.Get());
+                                   snapshot.motion_field.Get());
     }
     Microsoft::WRL::ComPtr<IDXGISwapChain1> swap_chain = preview.swap_chain;
     double render_cpu_ms = 0;
@@ -1870,6 +2028,20 @@ void WindowCaptureSession::Stop() {
     state_->motion_field_texture.Reset();
     state_->motion_field_view.Reset();
     state_->motion_field_uav.Reset();
+    state_->coarse_motion_field_texture.Reset();
+    state_->coarse_motion_field_view.Reset();
+    state_->coarse_motion_field_uav.Reset();
+    state_->wide_motion_field_texture.Reset();
+    state_->wide_motion_field_view.Reset();
+    state_->wide_motion_field_uav.Reset();
+    state_->ultra_motion_enabled = false;
+    state_->pending_generation_frames.clear();
+    state_->next_generation_snapshot = 0;
+    for (auto& snapshot : state_->generation_snapshots) {
+      snapshot.previous_frame.Reset();
+      snapshot.current_frame.Reset();
+      snapshot.motion_field.Reset();
+    }
     state_->gpu_frames_ready = 0;
     state_->gpu_motion_field_ready = false;
     ReleaseGenerationPreview(state_->generation_preview);
@@ -1917,6 +2089,8 @@ bool WindowCaptureSession::StartGenerationPreview(
       preset == FrameGenerationPreset::kPerformance
           ? 16
           : preset == FrameGenerationPreset::kUltra ? 4 : 8;
+  const bool requested_ultra_motion =
+      preset == FrameGenerationPreset::kUltra;
   if (state_->motion_block_size != requested_block_size) {
     const HRESULT result = CreateMotionFieldResources(
         state_->d3d_device.Get(),
@@ -1933,11 +2107,62 @@ bool WindowCaptureSession::StartGenerationPreview(
     state_->motion_block_size = requested_block_size;
     state_->gpu_motion_field_ready = false;
   }
+  if (requested_ultra_motion &&
+      (!state_->coarse_motion_field_view ||
+       !state_->coarse_motion_field_uav)) {
+    const HRESULT result = CreateMotionFieldResources(
+        state_->d3d_device.Get(),
+        static_cast<UINT>(state_->gpu_resource_width),
+        static_cast<UINT>(state_->gpu_resource_height), 8,
+        state_->coarse_motion_field_texture,
+        state_->coarse_motion_field_view,
+        state_->coarse_motion_field_uav);
+    if (FAILED(result)) {
+      state_->gpu_pipeline_error =
+          "No se pudo crear el campo auxiliar para el perfil Ultra.";
+      *error = state_->gpu_pipeline_error;
+      return false;
+    }
+  }
+  if (requested_ultra_motion &&
+      (!state_->wide_motion_field_view || !state_->wide_motion_field_uav)) {
+    const HRESULT result = CreateMotionFieldResources(
+        state_->d3d_device.Get(),
+        static_cast<UINT>(state_->gpu_resource_width),
+        static_cast<UINT>(state_->gpu_resource_height), 16,
+        state_->wide_motion_field_texture, state_->wide_motion_field_view,
+        state_->wide_motion_field_uav);
+    if (FAILED(result)) {
+      state_->gpu_pipeline_error =
+          "No se pudo crear el campo auxiliar grueso para el perfil Ultra.";
+      *error = state_->gpu_pipeline_error;
+      return false;
+    }
+  }
+  state_->ultra_motion_enabled = requested_ultra_motion;
+  if (!requested_ultra_motion) {
+    state_->coarse_motion_field_texture.Reset();
+    state_->coarse_motion_field_view.Reset();
+    state_->coarse_motion_field_uav.Reset();
+    state_->wide_motion_field_texture.Reset();
+    state_->wide_motion_field_view.Reset();
+    state_->wide_motion_field_uav.Reset();
+  }
 
   const int output_multiplier =
       preset == FrameGenerationPreset::kUltra ? 3 : 2;
   state_->generation_thread_stop = false;
-  state_->generation_frame_version = 0;
+  state_->pending_generation_frames.clear();
+  state_->next_generation_snapshot = 0;
+  const HRESULT snapshot_result = CreateGenerationFrameSnapshots(
+      state_->d3d_device.Get(), state_->gpu_frame_textures[0].Get(),
+      state_->gpu_frame_textures[1].Get(),
+      state_->motion_field_texture.Get(), state_->generation_snapshots);
+  if (FAILED(snapshot_result)) {
+    *error = "No se pudieron reservar snapshots GPU para la cola de generación.";
+    state_->gpu_pipeline_error = *error;
+    return false;
+  }
   const auto state = state_;
   if (!CreateGenerationPreview(
       state->d3d_device.Get(), state->gpu_resource_width,
@@ -1953,6 +2178,11 @@ bool WindowCaptureSession::StartGenerationPreview(
         ++state->generation_preview.window_size_version;
         state->generation_condition.notify_all();
       })) {
+    for (auto& snapshot : state_->generation_snapshots) {
+      snapshot.previous_frame.Reset();
+      snapshot.current_frame.Reset();
+      snapshot.motion_field.Reset();
+    }
     return false;
   }
   try {
@@ -1961,6 +2191,11 @@ bool WindowCaptureSession::StartGenerationPreview(
   } catch (const std::system_error&) {
     *error = "No se pudo iniciar el hilo de presentación de generación.";
     ReleaseGenerationPreview(state_->generation_preview);
+    for (auto& snapshot : state_->generation_snapshots) {
+      snapshot.previous_frame.Reset();
+      snapshot.current_frame.Reset();
+      snapshot.motion_field.Reset();
+    }
     return false;
   }
   return true;
@@ -1970,7 +2205,37 @@ void WindowCaptureSession::StopGenerationPreview() {
   StopGenerationPreviewWorker();
   std::lock_guard<std::mutex> lock(state_->mutex);
   ReleaseGenerationPreview(state_->generation_preview);
+  state_->pending_generation_frames.clear();
+  state_->next_generation_snapshot = 0;
+  state_->ultra_motion_enabled = false;
+  state_->coarse_motion_field_texture.Reset();
+  state_->coarse_motion_field_view.Reset();
+  state_->coarse_motion_field_uav.Reset();
+  state_->wide_motion_field_texture.Reset();
+  state_->wide_motion_field_view.Reset();
+  state_->wide_motion_field_uav.Reset();
+  for (auto& snapshot : state_->generation_snapshots) {
+    snapshot.previous_frame.Reset();
+    snapshot.current_frame.Reset();
+    snapshot.motion_field.Reset();
+  }
   state_->generation_thread_stop = false;
+  if (state_->motion_block_size != 16 && state_->d3d_device &&
+      state_->gpu_resource_width > 0 && state_->gpu_resource_height > 0) {
+    const HRESULT result = CreateMotionFieldResources(
+        state_->d3d_device.Get(),
+        static_cast<UINT>(state_->gpu_resource_width),
+        static_cast<UINT>(state_->gpu_resource_height), 16,
+        state_->motion_field_texture, state_->motion_field_view,
+        state_->motion_field_uav);
+    if (FAILED(result)) {
+      state_->gpu_pipeline_error =
+          "No se pudo restaurar el campo de movimiento base.";
+    } else {
+      state_->motion_block_size = 16;
+      state_->gpu_motion_field_ready = false;
+    }
+  }
 }
 
 WindowCaptureMetrics WindowCaptureSession::GetMetrics() const {

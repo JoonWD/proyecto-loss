@@ -1382,10 +1382,7 @@ class _WindowSourceCard extends StatelessWidget {
                   .map(
                     (preset) => DropdownMenuItem(
                       value: preset,
-                      child: Text(
-                        '${preset.label} · x${preset.outputMultiplier} · '
-                        '${preset.motionBlockSize}×${preset.motionBlockSize}',
-                      ),
+                      child: Text(preset.label),
                     ),
                   )
                   .toList(growable: false),
@@ -1493,7 +1490,7 @@ class _WindowSourceCard extends StatelessWidget {
           const SizedBox(height: 10),
           Text(
             captureMetrics?.generationPreviewRunning == true
-                ? 'Perfil ${generationPreset.label} · x${generationPreset.outputMultiplier}: estima movimiento en bloques de ${generationPreset.motionBlockSize}×${generationPreset.motionBlockSize}. Puede generar artefactos; la pantalla podría no mostrar cada llamada Present.'
+                ? 'Perfil ${generationPreset.label} · x${generationPreset.outputMultiplier}: ${generationPreset.motionDescription}. Puede generar artefactos; el contador no mide los refrescos visibles en pantalla.'
                 : 'Los datos del monitor corresponden al momento de selección. Los fotogramas capturados se mantienen en GPU; la generación experimental aún no se ha iniciado.',
             style: TextStyle(color: _mutedText, fontSize: 10, height: 1.4),
           ),
@@ -1538,7 +1535,7 @@ class _MetricsRow extends StatelessWidget {
                   : '${_formatFrameRate(frameRate!)} FPS',
             ),
             _MetricCard(
-              label: 'LLAMADAS PRESENT / S',
+              label: 'PRESENTACIONES / S',
               value: captureMetrics?.generationPreviewRunning == true
                   ? '${_formatFrameRate(captureMetrics!.generationFramesPerSecond)} /s'
                   : '—',

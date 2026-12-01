@@ -16,6 +16,11 @@ enum FrameGenerationPreset {
     balanced => 'Equilibrado',
     ultra => 'Ultra',
   };
+  String get motionDescription => switch (this) {
+    performance => 'movimiento en bloques de 16×16',
+    balanced => 'movimiento en bloques de 8×8',
+    ultra => 'refinamiento de movimiento de 16×16 a 8×8 y 4×4',
+  };
 }
 
 class WindowSource {

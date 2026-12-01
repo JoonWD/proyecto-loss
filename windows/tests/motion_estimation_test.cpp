@@ -37,7 +37,9 @@ struct MotionSample {
 
 struct MotionEstimationParameters {
   UINT block_size;
-  UINT padding[3];
+  UINT search_radius;
+  UINT coarse_block_size;
+  UINT padding;
 };
 
 void Check(HRESULT result, const char* operation) {
@@ -226,7 +228,9 @@ std::vector<MotionSample> RunEstimator(
     ID3D11Device* device, ID3D11DeviceContext* context,
     ID3D11ComputeShader* shader, unsigned int width, unsigned int height,
     const std::vector<Pixel>& previous, const std::vector<Pixel>& current,
-    unsigned int block_size) {
+    unsigned int block_size, unsigned int search_radius = 8,
+    const std::vector<MotionSample>* coarse_field = nullptr,
+    unsigned int coarse_block_size = 0) {
   const unsigned int field_width = (width + block_size - 1) / block_size;
   const unsigned int field_height = (height + block_size - 1) / block_size;
   auto previous_texture =
@@ -260,7 +264,35 @@ std::vector<MotionSample> RunEstimator(
                                           &field_view),
         "Create motion field view");
 
-  const MotionEstimationParameters parameters{block_size, {0, 0, 0}};
+  ComPtr<ID3D11Texture2D> coarse_texture;
+  ComPtr<ID3D11ShaderResourceView> coarse_view;
+  if (coarse_field != nullptr) {
+    const unsigned int coarse_width =
+        (width + coarse_block_size - 1) / coarse_block_size;
+    const unsigned int coarse_height =
+        (height + coarse_block_size - 1) / coarse_block_size;
+    D3D11_TEXTURE2D_DESC coarse_description{};
+    coarse_description.Width = coarse_width;
+    coarse_description.Height = coarse_height;
+    coarse_description.MipLevels = 1;
+    coarse_description.ArraySize = 1;
+    coarse_description.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+    coarse_description.SampleDesc.Count = 1;
+    coarse_description.Usage = D3D11_USAGE_DEFAULT;
+    coarse_description.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA coarse_data{};
+    coarse_data.pSysMem = coarse_field->data();
+    coarse_data.SysMemPitch = coarse_width * sizeof(MotionSample);
+    Check(device->CreateTexture2D(&coarse_description, &coarse_data,
+                                  &coarse_texture),
+          "Create coarse motion field");
+    Check(device->CreateShaderResourceView(coarse_texture.Get(), nullptr,
+                                           &coarse_view),
+          "Create coarse motion field view");
+  }
+
+  const MotionEstimationParameters parameters{
+      block_size, search_radius, coarse_block_size, 0};
   D3D11_BUFFER_DESC parameters_description{};
   parameters_description.ByteWidth = sizeof(parameters);
   parameters_description.Usage = D3D11_USAGE_DEFAULT;
@@ -273,19 +305,20 @@ std::vector<MotionSample> RunEstimator(
         "Create motion parameters");
 
   ID3D11ShaderResourceView* input_views[] = {previous_view.Get(),
-                                              current_view.Get()};
+                                              current_view.Get(),
+                                              coarse_view.Get()};
   ID3D11UnorderedAccessView* output_views[] = {field_view.Get()};
   ID3D11Buffer* parameter_buffers[] = {parameters_buffer.Get()};
   context->CSSetShader(shader, nullptr, 0);
   context->CSSetConstantBuffers(0, 1, parameter_buffers);
-  context->CSSetShaderResources(0, 2, input_views);
+  context->CSSetShaderResources(0, 3, input_views);
   context->CSSetUnorderedAccessViews(0, 1, output_views, nullptr);
   context->Dispatch((field_width + 7) / 8, (field_height + 7) / 8, 1);
 
-  ID3D11ShaderResourceView* null_input_views[] = {nullptr, nullptr};
+  ID3D11ShaderResourceView* null_input_views[] = {nullptr, nullptr, nullptr};
   ID3D11UnorderedAccessView* null_output_views[] = {nullptr};
   ID3D11Buffer* null_parameter_buffers[] = {nullptr};
-  context->CSSetShaderResources(0, 2, null_input_views);
+  context->CSSetShaderResources(0, 3, null_input_views);
   context->CSSetUnorderedAccessViews(0, 1, null_output_views, nullptr);
   context->CSSetConstantBuffers(0, 1, null_parameter_buffers);
   context->CSSetShader(nullptr, nullptr, 0);
@@ -316,6 +349,32 @@ std::vector<MotionSample> RunEstimator(
   return result;
 }
 
+std::vector<MotionSample> RunUltraEstimator(
+    ID3D11Device* device, ID3D11DeviceContext* context,
+    ID3D11ComputeShader* shader, unsigned int width, unsigned int height,
+    const std::vector<Pixel>& previous, const std::vector<Pixel>& current) {
+  const auto coarse_field =
+      RunEstimator(device, context, shader, width, height, previous, current,
+                   16);
+  const auto medium_field =
+      RunEstimator(device, context, shader, width, height, previous, current, 8,
+                   4, &coarse_field, 16);
+  return RunEstimator(device, context, shader, width, height, previous, current,
+                      4, 2, &medium_field, 8);
+}
+
+std::vector<MotionSample> RunProfileEstimator(
+    ID3D11Device* device, ID3D11DeviceContext* context,
+    ID3D11ComputeShader* shader, unsigned int width, unsigned int height,
+    const std::vector<Pixel>& previous, const std::vector<Pixel>& current,
+    unsigned int block_size) {
+  return block_size == 4
+             ? RunUltraEstimator(device, context, shader, width, height,
+                                 previous, current)
+             : RunEstimator(device, context, shader, width, height, previous,
+                            current, block_size);
+}
+
 const MotionSample& At(const std::vector<MotionSample>& field,
                        unsigned int field_width, unsigned int x,
                        unsigned int y) {
@@ -342,7 +401,7 @@ void CheckFieldValues(const std::vector<MotionSample>& field) {
   for (const auto& sample : field) {
     if (!std::isfinite(sample.x) || !std::isfinite(sample.y) ||
         !std::isfinite(sample.confidence) || !std::isfinite(sample.error) ||
-        std::abs(sample.x) > 8 || std::abs(sample.y) > 8 ||
+        std::abs(sample.x) > 14 || std::abs(sample.y) > 14 ||
         sample.confidence < 0 || sample.confidence > 1 || sample.error < 0 ||
         sample.error > 1) {
       throw std::runtime_error("Motion field contains an invalid sample.");
@@ -396,8 +455,8 @@ void RunCase(ID3D11Device* device, ID3D11DeviceContext* context,
                dy, block_size) > 1.0e-5f) {
     throw std::runtime_error("Synthetic frames do not match the requested shift.");
   }
-  const auto field = RunEstimator(device, context, shader, width, height,
-                                  previous, current, block_size);
+  const auto field = RunProfileEstimator(device, context, shader, width, height,
+                                         previous, current, block_size);
   if (field.size() != static_cast<size_t>(field_width) * field_height) {
     throw std::runtime_error("Motion field dimensions are incorrect.");
   }
@@ -627,8 +686,9 @@ void RunGenerationQualityCase(ID3D11Device* device,
       Translate(previous, width, height, source_displacement, 0);
   const auto reference =
       Translate(previous, width, height, source_displacement / 2, 0);
-  const auto motion = RunEstimator(device, context, motion_shader, width,
-                                   height, previous, current, block_size);
+  const auto motion = RunProfileEstimator(device, context, motion_shader, width,
+                                          height, previous, current,
+                                          block_size);
   double generation_gpu_ms = 0.0;
   const auto generated = RenderInterpolatedFrame(
       device, context, vertex_shader, pixel_shader, previous, current, motion,
@@ -657,8 +717,9 @@ void RunOcclusionQualityCase(ID3D11Device* device,
   const auto previous = MakeOcclusionFrame(width, height, 0);
   const auto current = MakeOcclusionFrame(width, height, 2);
   const auto reference = MakeOcclusionFrame(width, height, 1);
-  const auto motion = RunEstimator(device, context, motion_shader, width,
-                                   height, previous, current, block_size);
+  const auto motion = RunProfileEstimator(device, context, motion_shader, width,
+                                          height, previous, current,
+                                          block_size);
   const auto generated = RenderInterpolatedFrame(
       device, context, vertex_shader, pixel_shader, previous, current, motion,
       width, height, block_size);
@@ -687,8 +748,9 @@ void RunSceneCutQualityCase(ID3D11Device* device,
   const std::vector<Pixel> current =
       textured ? MakePattern(width, height, false, 7654321u)
                : std::vector<Pixel>(pixel_count, Pixel{224, 224, 224, 255});
-  const auto motion = RunEstimator(device, context, motion_shader, width,
-                                   height, previous, current, block_size);
+  const auto motion = RunProfileEstimator(device, context, motion_shader, width,
+                                          height, previous, current,
+                                          block_size);
   const auto generated = RenderInterpolatedFrame(
       device, context, vertex_shader, pixel_shader, previous, current, motion,
       width, height, block_size);
@@ -830,15 +892,38 @@ void RunPipelineBenchmarkCase(ID3D11Device* device,
   Check(device->CreateUnorderedAccessView(motion_texture.Get(), nullptr,
                                           &motion_view),
         "Create motion output view");
-  const MotionEstimationParameters parameters{block_size, {0, 0, 0}};
+  ComPtr<ID3D11Texture2D> coarse_motion_texture;
+  ComPtr<ID3D11ShaderResourceView> coarse_motion_view;
+  ComPtr<ID3D11UnorderedAccessView> coarse_motion_uav;
+  ComPtr<ID3D11Texture2D> wide_motion_texture;
+  ComPtr<ID3D11ShaderResourceView> wide_motion_view;
+  ComPtr<ID3D11UnorderedAccessView> wide_motion_uav;
+  if (block_size == 4) {
+    coarse_motion_texture = CreateOutputTexture(
+        device, (width + 7) / 8, (height + 7) / 8,
+        DXGI_FORMAT_R32G32B32A32_FLOAT, true);
+    Check(device->CreateShaderResourceView(coarse_motion_texture.Get(),
+                                           nullptr, &coarse_motion_view),
+          "Create coarse motion field view");
+    Check(device->CreateUnorderedAccessView(coarse_motion_texture.Get(),
+                                            nullptr, &coarse_motion_uav),
+          "Create coarse motion field output view");
+    wide_motion_texture = CreateOutputTexture(
+        device, (width + 15) / 16, (height + 15) / 16,
+        DXGI_FORMAT_R32G32B32A32_FLOAT, true);
+    Check(device->CreateShaderResourceView(wide_motion_texture.Get(), nullptr,
+                                           &wide_motion_view),
+          "Create wide motion field view");
+    Check(device->CreateUnorderedAccessView(wide_motion_texture.Get(), nullptr,
+                                            &wide_motion_uav),
+          "Create wide motion field output view");
+  }
   D3D11_BUFFER_DESC parameters_description{};
-  parameters_description.ByteWidth = sizeof(parameters);
+  parameters_description.ByteWidth = sizeof(MotionEstimationParameters);
   parameters_description.Usage = D3D11_USAGE_DEFAULT;
   parameters_description.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-  D3D11_SUBRESOURCE_DATA parameters_data{};
-  parameters_data.pSysMem = &parameters;
   ComPtr<ID3D11Buffer> parameters_buffer;
-  Check(device->CreateBuffer(&parameters_description, &parameters_data,
+  Check(device->CreateBuffer(&parameters_description, nullptr,
                              &parameters_buffer),
         "Create motion parameters");
 
@@ -869,21 +954,44 @@ void RunPipelineBenchmarkCase(ID3D11Device* device,
     }));
 
     motion_times.push_back(MeasureGpuWork(device, context, [&] {
-      ID3D11ShaderResourceView* input_views[] = {
-          processing_views[0].Get(), processing_views[1].Get(),
-      };
-      ID3D11UnorderedAccessView* output_views[] = {motion_view.Get()};
       ID3D11Buffer* parameter_buffers[] = {parameters_buffer.Get()};
       context->CSSetShader(motion_shader, nullptr, 0);
       context->CSSetConstantBuffers(0, 1, parameter_buffers);
-      context->CSSetShaderResources(0, 2, input_views);
-      context->CSSetUnorderedAccessViews(0, 1, output_views, nullptr);
-      context->Dispatch((field_width + 7) / 8, (field_height + 7) / 8, 1);
-      ID3D11ShaderResourceView* null_input_views[] = {nullptr, nullptr};
-      ID3D11UnorderedAccessView* null_output_views[] = {nullptr};
+      const auto dispatch_motion_pass =
+          [&](UINT pass_block_size, UINT search_radius,
+              UINT coarse_block_size, ID3D11UnorderedAccessView* output,
+              ID3D11ShaderResourceView* coarse) {
+            const MotionEstimationParameters parameters{
+                pass_block_size, search_radius, coarse_block_size, 0};
+            context->UpdateSubresource(parameters_buffer.Get(), 0, nullptr,
+                                       &parameters, 0, 0);
+            ID3D11ShaderResourceView* input_views[] = {
+                processing_views[0].Get(), processing_views[1].Get(), coarse};
+            ID3D11UnorderedAccessView* output_views[] = {output};
+            context->CSSetShaderResources(0, 3, input_views);
+            context->CSSetUnorderedAccessViews(0, 1, output_views, nullptr);
+            const unsigned int pass_width =
+                (width + pass_block_size - 1) / pass_block_size;
+            const unsigned int pass_height =
+                (height + pass_block_size - 1) / pass_block_size;
+            context->Dispatch((pass_width + 7) / 8, (pass_height + 7) / 8, 1);
+            ID3D11ShaderResourceView* null_input_views[] = {
+                nullptr, nullptr, nullptr};
+            ID3D11UnorderedAccessView* null_output_views[] = {nullptr};
+            context->CSSetShaderResources(0, 3, null_input_views);
+            context->CSSetUnorderedAccessViews(0, 1, null_output_views,
+                                               nullptr);
+          };
+      if (block_size == 4) {
+            dispatch_motion_pass(16, 8, 0, wide_motion_uav.Get(), nullptr);
+            dispatch_motion_pass(8, 4, 16, coarse_motion_uav.Get(),
+                                 wide_motion_view.Get());
+        dispatch_motion_pass(4, 2, 8, motion_view.Get(),
+                             coarse_motion_view.Get());
+      } else {
+        dispatch_motion_pass(block_size, 8, 0, motion_view.Get(), nullptr);
+      }
       ID3D11Buffer* null_parameter_buffers[] = {nullptr};
-      context->CSSetShaderResources(0, 2, null_input_views);
-      context->CSSetUnorderedAccessViews(0, 1, null_output_views, nullptr);
       context->CSSetConstantBuffers(0, 1, null_parameter_buffers);
       context->CSSetShader(nullptr, nullptr, 0);
     }));
@@ -961,8 +1069,12 @@ int main(int argc, char** argv) {
             true, 8);
     RunCase(device.Get(), context.Get(), motion_shader.Get(), 64, 48, 4, -2,
             false, 8);
+    RunCase(device.Get(), context.Get(), motion_shader.Get(), 65, 49, 7, -7,
+            false, 4);
+    RunCase(device.Get(), context.Get(), motion_shader.Get(), 65, 49, -8, 8,
+            false, 4);
 
-    std::cout << "Motion shader passed fourteen hardware-GPU cases.\n";
+    std::cout << "Motion shader passed sixteen hardware-GPU cases.\n";
     if (run_quality) {
       const auto vertex_bytecode = CompileShaderBytecode(
           generation_source, "generation_preview.hlsl", "VertexMain",
@@ -1045,6 +1157,9 @@ int main(int argc, char** argv) {
       RunPipelineBenchmarkCase(device.Get(), context.Get(),
                                difference_shader.Get(), motion_shader.Get(),
                                1920, 1080, 4);
+      RunPipelineBenchmarkCase(device.Get(), context.Get(),
+                               difference_shader.Get(), motion_shader.Get(),
+                               2560, 1440, 4);
       RunPipelineBenchmarkCase(device.Get(), context.Get(),
                                difference_shader.Get(), motion_shader.Get(),
                                3840, 2160, 16);

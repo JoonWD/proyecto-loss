@@ -361,7 +361,7 @@ void main() {
       find.byType(DropdownButtonFormField<FrameGenerationPreset>),
     );
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Ultra · x3 · 4×4').last);
+    await tester.tap(find.text('Ultra').last);
     await tester.pumpAndSettle();
 
     await tester.ensureVisible(find.text('Probar generación'));
@@ -375,11 +375,17 @@ void main() {
       findsOneWidget,
     );
     expect(
-      find.textContaining('pantalla podría no mostrar cada llamada Present'),
+      find.textContaining('no mide los refrescos visibles en pantalla'),
+      findsOneWidget,
+    );
+    expect(
+      find.textContaining(
+        'Perfil Ultra · x3: refinamiento de movimiento de 16×16 a 8×8 y 4×4',
+      ),
       findsOneWidget,
     );
     expect(find.text('48 /s'), findsOneWidget);
-    expect(find.text('LLAMADAS PRESENT / S'), findsOneWidget);
+    expect(find.text('PRESENTACIONES / S'), findsOneWidget);
     expect(find.text('FPS DE SALIDA'), findsNothing);
 
     await tester.ensureVisible(find.text('Detener generación'));

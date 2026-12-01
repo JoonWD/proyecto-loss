@@ -18,12 +18,14 @@ del contador interno de FPS que muestra un juego. Los fotogramas permanecen en
 GPU mediante dos buffers D3D11 consecutivos, independientes de la vista previa
 de Flutter y sin lectura de píxeles a la CPU. Los shaders de cómputo calculan
 la diferencia por píxel y una estimación inicial de movimiento por bloques;
-ambos resultados permanecen en texturas GPU. Los perfiles estiman movimiento
-en bloques de 16 × 16, 8 × 8 y 4 × 4 píxeles, respectivamente, con cuatro
-muestras de luminancia y búsqueda entera hasta ±8 píxeles. Las pruebas nativas
-ejecutan los shaders D3D11 reales con movimientos sintéticos y escenas con
-oclusión o cortes; todavía falta validar imágenes reales y el campo no
-constituye por sí solo un método de interpolación robusto.
+ambos resultados permanecen en texturas GPU. Rendimiento y Equilibrado estiman
+movimiento en bloques de 16 × 16 y 8 × 8 píxeles, respectivamente. Ultra usa
+tres pases jerárquicos: bloques de 16 × 16 con búsqueda ±8, refinamiento 8 × 8
+con búsqueda local ±4 y refinamiento final 4 × 4 con búsqueda local ±2. Cada
+bloque compara cuatro muestras de luminancia. Las pruebas nativas ejecutan los
+shaders D3D11 reales con movimientos sintéticos y escenas con oclusión o
+cortes; todavía falta validar imágenes reales y el campo no constituye por sí
+solo un método de interpolación robusto.
 En sistemas compatibles, el cursor del sistema se excluye; los cambios visuales
 de la aplicación provocados por el mouse (como controles o efectos al pasar por
 encima) sí cuentan como fotogramas. La generación de cuadros intermedios sigue
@@ -80,8 +82,12 @@ La salida informa el MAE y el coste GPU del shader de generación; en la RX 6800
 XT, el coste medido fue 0.10 ms a 720p y 0.20 ms a 1080p, sin ser garantía para
 otro hardware. Los umbrales de MAE son 1/255 en estas escenas sintéticas; excluye
 bordes sin correspondencia. Estas pruebas no sustituyen la evaluación con video
-real. `--benchmark` mide por separado una copia D3D11 y ambos shaders de cómputo;
-no incluye la captura WGC ni la presentación. Añade el argumento deseado al
+real. `--benchmark` mide por separado una copia D3D11 y los shaders de diferencia y
+movimiento; no incluye la captura WGC, las copias de snapshots de la cola ni la
+presentación. En la RX 6800 XT, el pase de movimiento Ultra midió 5.34 ms a
+1080p y 11.89 ms a 1440p; el trabajo medido de copia, diferencia y movimiento
+sumó 12.13 ms a 1440p. Son pruebas sintéticas, no garantizan la cadencia real
+del pipeline ni el rendimiento en otro hardware. Añade el argumento deseado al
 ejecutar el programa.
 
 Durante una captura real, la aplicación también muestra la última medición de
@@ -116,22 +122,22 @@ Elige uno de los perfiles antes de iniciar la generación:
 - **Equilibrado**: genera un intermedio (x2) y estima movimiento en bloques de
   8 × 8 píxeles.
 - **Ultra**: genera dos intermedios (x3) y estima movimiento en bloques de
-  4 × 4 píxeles.
+  4 × 4 píxeles mediante refinamiento jerárquico 16 × 16 → 8 × 8 → 4 × 4.
 
-Los tres perfiles usan cuatro muestras SAD por bloque y buscan desplazamientos
-enteros hasta ±8 píxeles. Los bloques más pequeños pueden describir movimiento
-local con más detalle, pero no garantizan mejor calidad. En la RX 6800 XT, las
-pruebas sintéticas a 720p dieron MAE 0.055/255 en oclusión y 0.163/255 en corte
-texturizado con bloques 4 × 4, frente a 0.057/255 y 0.193/255 con 8 × 8. Son
-referencias sintéticas, no garantías de calidad visual. El benchmark del shader
-de movimiento midió 13.22 ms a 1080p con bloques 4 × 4 (frente a 7.22 ms con
-8 × 8); excluye WGC, generación y presentación, así que el perfil puede reducir
-la cadencia real incluso en hardware potente. Ultra intenta presentar tres
-cuadros por cada intervalo entre fuentes, sin limitar el multiplicador a la
-frecuencia informada del monitor. La salida puede contener artefactos, en
-especial con oclusiones, movimiento rápido o cambios de escena. La métrica
-**Llamadas Present / s** cuenta llamadas `Present` exitosas; no mide refrescos
-únicos confirmados en el monitor ni demuestra por sí sola la calidad percibida.
+Ultra busca un campo de movimiento más detallado y usa una cola GPU acotada para
+conservar los pares pendientes sin acumular latencia ilimitada. En la RX 6800
+XT, las pruebas sintéticas a 720p dieron MAE 0.057/255 en oclusión y 0.445/255
+en corte texturizado con el refinamiento Ultra; son referencias sintéticas, no
+garantías de calidad visual. El pase de movimiento midió 5.34 ms a 1080p y
+11.89 ms a 1440p; el benchmark excluye WGC, las copias de snapshots, generación
+y presentación. Por tanto, Ultra todavía puede reducir la cadencia en equipos
+que no completen el pipeline a tiempo, incluso si su pantalla anuncia 200 Hz.
+Intenta presentar tres cuadros por cada intervalo entre fuentes, sin limitar el
+multiplicador a la frecuencia informada del monitor. La salida puede contener
+artefactos, en especial con oclusiones, movimiento rápido o cambios de escena.
+La métrica **Presentaciones / s** cuenta llamadas `Present` exitosas; no mide
+refrescos únicos confirmados en el monitor ni demuestra por sí sola la calidad
+percibida.
 Este prototipo no integra FSR ni DLSS y todavía no es una solución de uso
 general.
 El visor conserva la relación de aspecto de la fuente al redimensionarlo o
