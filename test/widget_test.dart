@@ -214,6 +214,7 @@ void main() {
   ) async {
     var statusRequests = 0;
     var generationPreviewRunning = false;
+    FrameGenerationPreset? requestedPreset;
     await tester.pumpWidget(
       MaterialApp(
         home: GenerationHomePage(
@@ -263,7 +264,8 @@ void main() {
               generationCpuMs: generationPreviewRunning ? 2.4 : 0,
             );
           },
-          startGenerationPreview: () async {
+          startGenerationPreview: (preset) async {
+            requestedPreset = preset;
             generationPreviewRunning = true;
             return const WindowCaptureMetrics(
               running: true,
@@ -352,25 +354,35 @@ void main() {
     final trend = tester.widget<FpsTrendChart>(find.byType(FpsTrendChart));
     expect(trend.points.length, greaterThan(1));
 
+    await tester.ensureVisible(
+      find.byType(DropdownButtonFormField<FrameGenerationPreset>),
+    );
+    await tester.tap(
+      find.byType(DropdownButtonFormField<FrameGenerationPreset>),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Ultra · x3 · 8×8').last);
+    await tester.pumpAndSettle();
+
     await tester.ensureVisible(find.text('Probar generación'));
     await tester.tap(find.text('Probar generación'));
     await tester.pumpAndSettle();
 
+    expect(requestedPreset, FrameGenerationPreset.ultra);
     expect(find.text('Detener generación'), findsOneWidget);
     expect(
       find.text('Intermedios generados: 36 · llamadas Present exitosas: 72'),
       findsOneWidget,
     );
     expect(
-      find.textContaining(
-        'Las llamadas Present por segundo no confirman refrescos únicos',
-      ),
+      find.textContaining('pantalla podría no mostrar cada llamada Present'),
       findsOneWidget,
     );
     expect(find.text('48 /s'), findsOneWidget);
     expect(find.text('LLAMADAS PRESENT / S'), findsOneWidget);
     expect(find.text('FPS DE SALIDA'), findsNothing);
 
+    await tester.ensureVisible(find.text('Detener generación'));
     await tester.tap(find.text('Detener generación'));
     await tester.pumpAndSettle();
     expect(find.text('Probar generación'), findsOneWidget);

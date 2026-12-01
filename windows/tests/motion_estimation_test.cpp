@@ -35,6 +35,11 @@ struct MotionSample {
   float error;
 };
 
+struct MotionEstimationParameters {
+  UINT block_size;
+  UINT padding[3];
+};
+
 void Check(HRESULT result, const char* operation) {
   if (FAILED(result)) {
     throw std::runtime_error(std::string(operation) + " failed with HRESULT " +
@@ -131,13 +136,16 @@ std::vector<Pixel> Translate(const std::vector<Pixel>& previous,
 float BlockSad(const std::vector<Pixel>& previous,
                const std::vector<Pixel>& current, unsigned int width,
                unsigned int height, unsigned int block_x,
-               unsigned int block_y, int dx, int dy) {
+               unsigned int block_y, int dx, int dy,
+               unsigned int block_size) {
   float sad = 0.0f;
   unsigned int sample_count = 0;
-  for (int y = 4; y < 16; y += 8) {
-    for (int x = 4; x < 16; x += 8) {
-      const int current_x = static_cast<int>(block_x * 16) + x;
-      const int current_y = static_cast<int>(block_y * 16) + y;
+  const int sample_near = static_cast<int>(block_size / 4);
+  const int sample_far = static_cast<int>(block_size * 3 / 4);
+  for (const int y : {sample_near, sample_far}) {
+    for (const int x : {sample_near, sample_far}) {
+      const int current_x = static_cast<int>(block_x * block_size) + x;
+      const int current_y = static_cast<int>(block_y * block_size) + y;
       if (current_x >= static_cast<int>(width) ||
           current_y >= static_cast<int>(height)) {
         continue;
@@ -192,9 +200,10 @@ ComPtr<ID3D11Texture2D> CreateFrameTexture(
 std::vector<MotionSample> RunEstimator(
     ID3D11Device* device, ID3D11DeviceContext* context,
     ID3D11ComputeShader* shader, unsigned int width, unsigned int height,
-    const std::vector<Pixel>& previous, const std::vector<Pixel>& current) {
-  const unsigned int field_width = (width + 15) / 16;
-  const unsigned int field_height = (height + 15) / 16;
+    const std::vector<Pixel>& previous, const std::vector<Pixel>& current,
+    unsigned int block_size) {
+  const unsigned int field_width = (width + block_size - 1) / block_size;
+  const unsigned int field_height = (height + block_size - 1) / block_size;
   auto previous_texture =
       CreateFrameTexture(device, width, height, previous);
   auto current_texture = CreateFrameTexture(device, width, height, current);
@@ -226,18 +235,34 @@ std::vector<MotionSample> RunEstimator(
                                           &field_view),
         "Create motion field view");
 
+  const MotionEstimationParameters parameters{block_size, {0, 0, 0}};
+  D3D11_BUFFER_DESC parameters_description{};
+  parameters_description.ByteWidth = sizeof(parameters);
+  parameters_description.Usage = D3D11_USAGE_DEFAULT;
+  parameters_description.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+  D3D11_SUBRESOURCE_DATA parameters_data{};
+  parameters_data.pSysMem = &parameters;
+  ComPtr<ID3D11Buffer> parameters_buffer;
+  Check(device->CreateBuffer(&parameters_description, &parameters_data,
+                             &parameters_buffer),
+        "Create motion parameters");
+
   ID3D11ShaderResourceView* input_views[] = {previous_view.Get(),
                                               current_view.Get()};
   ID3D11UnorderedAccessView* output_views[] = {field_view.Get()};
+  ID3D11Buffer* parameter_buffers[] = {parameters_buffer.Get()};
   context->CSSetShader(shader, nullptr, 0);
+  context->CSSetConstantBuffers(0, 1, parameter_buffers);
   context->CSSetShaderResources(0, 2, input_views);
   context->CSSetUnorderedAccessViews(0, 1, output_views, nullptr);
   context->Dispatch((field_width + 7) / 8, (field_height + 7) / 8, 1);
 
   ID3D11ShaderResourceView* null_input_views[] = {nullptr, nullptr};
   ID3D11UnorderedAccessView* null_output_views[] = {nullptr};
+  ID3D11Buffer* null_parameter_buffers[] = {nullptr};
   context->CSSetShaderResources(0, 2, null_input_views);
   context->CSSetUnorderedAccessViews(0, 1, null_output_views, nullptr);
+  context->CSSetConstantBuffers(0, 1, null_parameter_buffers);
   context->CSSetShader(nullptr, nullptr, 0);
 
   D3D11_TEXTURE2D_DESC staging_description = field_description;
@@ -302,16 +327,18 @@ void CheckFieldValues(const std::vector<MotionSample>& field) {
 
 void RunCase(ID3D11Device* device, ID3D11DeviceContext* context,
              ID3D11ComputeShader* shader, unsigned int width,
-             unsigned int height, int dx, int dy, bool flat = false) {
+             unsigned int height, int dx, int dy, bool flat = false,
+             unsigned int block_size = 16) {
   const auto previous = MakePattern(width, height, flat);
   const auto current = Translate(previous, width, height, dx, dy);
-  if (BlockSad(previous, current, width, height, 2, 1, dx, dy) > 1.0e-5f) {
+  if (BlockSad(previous, current, width, height, 2, 1, dx, dy, block_size) >
+      1.0e-5f) {
     throw std::runtime_error("Synthetic frames do not match the requested shift.");
   }
-  const auto field =
-      RunEstimator(device, context, shader, width, height, previous, current);
-  const unsigned int field_width = (width + 15) / 16;
-  const unsigned int field_height = (height + 15) / 16;
+  const auto field = RunEstimator(device, context, shader, width, height,
+                                  previous, current, block_size);
+  const unsigned int field_width = (width + block_size - 1) / block_size;
+  const unsigned int field_height = (height + block_size - 1) / block_size;
   if (field.size() != static_cast<size_t>(field_width) * field_height) {
     throw std::runtime_error("Motion field dimensions are incorrect.");
   }
@@ -416,7 +443,8 @@ void RunPipelineBenchmarkCase(ID3D11Device* device,
                               ID3D11DeviceContext* context,
                               ID3D11ComputeShader* difference_shader,
                               ID3D11ComputeShader* motion_shader,
-                              unsigned int width, unsigned int height) {
+                              unsigned int width, unsigned int height,
+                              unsigned int block_size) {
   const auto previous_pixels = MakePattern(width, height, true);
   const auto current_pixels = Translate(previous_pixels, width, height, 2, -1);
   std::array<ComPtr<ID3D11Texture2D>, 2> source_frames = {
@@ -442,8 +470,8 @@ void RunPipelineBenchmarkCase(ID3D11Device* device,
                                           &difference_view),
         "Create difference output view");
 
-  const unsigned int field_width = (width + 15) / 16;
-  const unsigned int field_height = (height + 15) / 16;
+  const unsigned int field_width = (width + block_size - 1) / block_size;
+  const unsigned int field_height = (height + block_size - 1) / block_size;
   auto motion_texture =
       CreateOutputTexture(device, field_width, field_height,
                           DXGI_FORMAT_R32G32B32A32_FLOAT, true);
@@ -451,6 +479,17 @@ void RunPipelineBenchmarkCase(ID3D11Device* device,
   Check(device->CreateUnorderedAccessView(motion_texture.Get(), nullptr,
                                           &motion_view),
         "Create motion output view");
+  const MotionEstimationParameters parameters{block_size, {0, 0, 0}};
+  D3D11_BUFFER_DESC parameters_description{};
+  parameters_description.ByteWidth = sizeof(parameters);
+  parameters_description.Usage = D3D11_USAGE_DEFAULT;
+  parameters_description.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+  D3D11_SUBRESOURCE_DATA parameters_data{};
+  parameters_data.pSysMem = &parameters;
+  ComPtr<ID3D11Buffer> parameters_buffer;
+  Check(device->CreateBuffer(&parameters_description, &parameters_data,
+                             &parameters_buffer),
+        "Create motion parameters");
 
   std::vector<double> copy_times;
   std::vector<double> difference_times;
@@ -483,14 +522,18 @@ void RunPipelineBenchmarkCase(ID3D11Device* device,
           processing_views[0].Get(), processing_views[1].Get(),
       };
       ID3D11UnorderedAccessView* output_views[] = {motion_view.Get()};
+      ID3D11Buffer* parameter_buffers[] = {parameters_buffer.Get()};
       context->CSSetShader(motion_shader, nullptr, 0);
+      context->CSSetConstantBuffers(0, 1, parameter_buffers);
       context->CSSetShaderResources(0, 2, input_views);
       context->CSSetUnorderedAccessViews(0, 1, output_views, nullptr);
-      context->Dispatch((width + 127) / 128, (height + 127) / 128, 1);
+      context->Dispatch((field_width + 7) / 8, (field_height + 7) / 8, 1);
       ID3D11ShaderResourceView* null_input_views[] = {nullptr, nullptr};
       ID3D11UnorderedAccessView* null_output_views[] = {nullptr};
+      ID3D11Buffer* null_parameter_buffers[] = {nullptr};
       context->CSSetShaderResources(0, 2, null_input_views);
       context->CSSetUnorderedAccessViews(0, 1, null_output_views, nullptr);
+      context->CSSetConstantBuffers(0, 1, null_parameter_buffers);
       context->CSSetShader(nullptr, nullptr, 0);
     }));
   }
@@ -498,7 +541,8 @@ void RunPipelineBenchmarkCase(ID3D11Device* device,
   const double copy_ms = Median(copy_times);
   const double difference_ms = Median(difference_times);
   const double motion_ms = Median(motion_times);
-  std::cout << "Pipeline " << width << "x" << height
+  std::cout << "Pipeline " << width << "x" << height << " block "
+            << block_size << "x" << block_size
             << " GPU median: copy " << copy_ms << " ms, difference "
             << difference_ms << " ms, motion " << motion_ms
             << " ms, sum of medians "
@@ -548,18 +592,41 @@ int main(int argc, char** argv) {
     RunCase(device.Get(), context.Get(), motion_shader.Get(), 65, 49, 8, -8);
     RunCase(device.Get(), context.Get(), motion_shader.Get(), 65, 49, 0, 0, true);
     RunCase(device.Get(), context.Get(), motion_shader.Get(), 64, 48, 4, -2);
+    RunCase(device.Get(), context.Get(), motion_shader.Get(), 65, 49, 0, 0,
+            false, 8);
+    RunCase(device.Get(), context.Get(), motion_shader.Get(), 65, 49, 4, -2,
+            false, 8);
+    RunCase(device.Get(), context.Get(), motion_shader.Get(), 65, 49, -6, 6,
+            false, 8);
+    RunCase(device.Get(), context.Get(), motion_shader.Get(), 65, 49, 7, -7,
+            false, 8);
+    RunCase(device.Get(), context.Get(), motion_shader.Get(), 65, 49, 8, -8,
+            false, 8);
+    RunCase(device.Get(), context.Get(), motion_shader.Get(), 65, 49, 0, 0,
+            true, 8);
+    RunCase(device.Get(), context.Get(), motion_shader.Get(), 64, 48, 4, -2,
+            false, 8);
 
-    std::cout << "Motion shader passed seven hardware-GPU cases.\n";
+    std::cout << "Motion shader passed fourteen hardware-GPU cases.\n";
     if (argc == 3) {
       RunPipelineBenchmarkCase(device.Get(), context.Get(),
                                difference_shader.Get(), motion_shader.Get(),
-                               1280, 720);
+                               1280, 720, 16);
       RunPipelineBenchmarkCase(device.Get(), context.Get(),
                                difference_shader.Get(), motion_shader.Get(),
-                               1920, 1080);
+                               1280, 720, 8);
       RunPipelineBenchmarkCase(device.Get(), context.Get(),
                                difference_shader.Get(), motion_shader.Get(),
-                               3840, 2160);
+                               1920, 1080, 16);
+      RunPipelineBenchmarkCase(device.Get(), context.Get(),
+                               difference_shader.Get(), motion_shader.Get(),
+                               1920, 1080, 8);
+      RunPipelineBenchmarkCase(device.Get(), context.Get(),
+                               difference_shader.Get(), motion_shader.Get(),
+                               3840, 2160, 16);
+      RunPipelineBenchmarkCase(device.Get(), context.Get(),
+                               difference_shader.Get(), motion_shader.Get(),
+                               3840, 2160, 8);
     }
     return 0;
   } catch (const std::exception& error) {

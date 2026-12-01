@@ -39,6 +39,12 @@ struct WindowCaptureMetrics {
   std::string gpu_pipeline_error;
 };
 
+enum class FrameGenerationPreset {
+  kPerformance,
+  kBalanced,
+  kUltra,
+};
+
 class WindowCaptureSession {
  public:
   explicit WindowCaptureSession(HWND window);
@@ -48,7 +54,8 @@ class WindowCaptureSession {
   WindowCaptureSession& operator=(const WindowCaptureSession&) = delete;
 
   void Stop();
-  bool StartGenerationPreview(std::string* error);
+  bool StartGenerationPreview(FrameGenerationPreset preset,
+                              std::string* error);
   void StopGenerationPreview();
   WindowCaptureMetrics GetMetrics() const;
 

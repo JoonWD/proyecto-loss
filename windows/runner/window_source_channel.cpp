@@ -241,6 +241,39 @@ bool GetWindowId(const flutter::EncodableValue* arguments, int64_t* id) {
   return false;
 }
 
+bool GetFrameGenerationPreset(const flutter::EncodableValue* arguments,
+                             FrameGenerationPreset* preset) {
+  const auto* map = arguments == nullptr
+                        ? nullptr
+                        : std::get_if<flutter::EncodableMap>(arguments);
+  if (map == nullptr) {
+    return false;
+  }
+
+  const auto it = map->find(flutter::EncodableValue("preset"));
+  if (it == map->end()) {
+    return false;
+  }
+  const auto* value = std::get_if<std::string>(&it->second);
+  if (value == nullptr) {
+    return false;
+  }
+
+  if (*value == "performance") {
+    *preset = FrameGenerationPreset::kPerformance;
+    return true;
+  }
+  if (*value == "balanced") {
+    *preset = FrameGenerationPreset::kBalanced;
+    return true;
+  }
+  if (*value == "ultra") {
+    *preset = FrameGenerationPreset::kUltra;
+    return true;
+  }
+  return false;
+}
+
 }  // namespace
 
 WindowSourceChannel::WindowSourceChannel(
@@ -318,8 +351,15 @@ WindowSourceChannel::WindowSourceChannel(
             return;
           }
 
+          FrameGenerationPreset preset;
+          if (!GetFrameGenerationPreset(call.arguments(), &preset)) {
+            result->Error("invalid_generation_preset",
+                          "Selecciona un perfil de generación válido.");
+            return;
+          }
+
           std::string error;
-          if (!capture_session_->StartGenerationPreview(&error)) {
+          if (!capture_session_->StartGenerationPreview(preset, &error)) {
             result->Error("generation_preview_failed", error);
             return;
           }

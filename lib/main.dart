@@ -124,7 +124,10 @@ class GenerationHomePage extends StatefulWidget {
   final Future<WindowCaptureMetrics> Function(int windowId)? startWindowCapture;
   final Future<WindowCaptureMetrics> Function()? readWindowCaptureStatus;
   final Future<void> Function()? stopWindowCapture;
-  final Future<WindowCaptureMetrics> Function()? startGenerationPreview;
+  final Future<WindowCaptureMetrics> Function(
+    FrameGenerationPreset preset,
+  )?
+  startGenerationPreview;
   final Future<WindowCaptureMetrics> Function()? stopGenerationPreview;
 
   @override
@@ -145,6 +148,7 @@ class _GenerationHomePageState extends State<GenerationHomePage> {
   String? _captureError;
   var _isStartingCapture = false;
   var _isTogglingGenerationPreview = false;
+  var _generationPreset = FrameGenerationPreset.balanced;
   var _isRefreshingCaptureStatus = false;
   var _captureSessionGeneration = 0;
   Timer? _captureStatusTimer;
@@ -470,7 +474,9 @@ class _GenerationHomePageState extends State<GenerationHomePage> {
           ? await (widget.stopGenerationPreview ??
                 _windowSourceService.stopGenerationPreview)()
           : await (widget.startGenerationPreview ??
-                _windowSourceService.startGenerationPreview)();
+                _windowSourceService.startGenerationPreview)(
+                _generationPreset,
+              );
       if (mounted) {
         setState(() {
           _captureMetrics = updatedMetrics;
@@ -636,6 +642,12 @@ class _GenerationHomePageState extends State<GenerationHomePage> {
                     onToggleCapture: _toggleWindowCapture,
                     isTogglingGenerationPreview: _isTogglingGenerationPreview,
                     onToggleGenerationPreview: _toggleGenerationPreview,
+                    generationPreset: _generationPreset,
+                    onGenerationPresetChanged: (preset) {
+                      setState(() {
+                        _generationPreset = preset;
+                      });
+                    },
                   ),
                 ),
               ],
@@ -806,6 +818,8 @@ class _Dashboard extends StatelessWidget {
     required this.onToggleCapture,
     required this.isTogglingGenerationPreview,
     required this.onToggleGenerationPreview,
+    required this.generationPreset,
+    required this.onGenerationPresetChanged,
   });
 
   final bool compact;
@@ -826,6 +840,8 @@ class _Dashboard extends StatelessWidget {
   final VoidCallback onToggleCapture;
   final bool isTogglingGenerationPreview;
   final VoidCallback onToggleGenerationPreview;
+  final FrameGenerationPreset generationPreset;
+  final ValueChanged<FrameGenerationPreset> onGenerationPresetChanged;
 
   @override
   Widget build(BuildContext context) {
@@ -867,6 +883,8 @@ class _Dashboard extends StatelessWidget {
                 onToggleCapture: onToggleCapture,
                 isTogglingGenerationPreview: isTogglingGenerationPreview,
                 onToggleGenerationPreview: onToggleGenerationPreview,
+                generationPreset: generationPreset,
+                onGenerationPresetChanged: onGenerationPresetChanged,
               ),
               const SizedBox(height: 16),
               _MetricsRow(
@@ -1169,6 +1187,8 @@ class _WindowSourceCard extends StatelessWidget {
     required this.onToggleCapture,
     required this.isTogglingGenerationPreview,
     required this.onToggleGenerationPreview,
+    required this.generationPreset,
+    required this.onGenerationPresetChanged,
   });
 
   final WindowSource? selectedWindow;
@@ -1181,6 +1201,8 @@ class _WindowSourceCard extends StatelessWidget {
   final VoidCallback onToggleCapture;
   final bool isTogglingGenerationPreview;
   final VoidCallback onToggleGenerationPreview;
+  final FrameGenerationPreset generationPreset;
+  final ValueChanged<FrameGenerationPreset> onGenerationPresetChanged;
 
   @override
   Widget build(BuildContext context) {
@@ -1346,6 +1368,42 @@ class _WindowSourceCard extends StatelessWidget {
               style: const TextStyle(color: Color(0xFFFF9A9A), fontSize: 11),
             ),
           ],
+          if (captureMetrics?.running == true &&
+              !captureMetrics!.generationPreviewRunning) ...[
+            const SizedBox(height: 12),
+            DropdownButtonFormField<FrameGenerationPreset>(
+              initialValue: generationPreset,
+              decoration: const InputDecoration(
+                labelText: 'Perfil de generación',
+                isDense: true,
+                border: OutlineInputBorder(),
+              ),
+              items: FrameGenerationPreset.values
+                  .map(
+                    (preset) => DropdownMenuItem(
+                      value: preset,
+                      child: Text(
+                        '${preset.label} · x${preset.outputMultiplier} · '
+                        '${preset.motionBlockSize}×${preset.motionBlockSize}',
+                      ),
+                    ),
+                  )
+                  .toList(growable: false),
+              onChanged: isTogglingGenerationPreview
+                  ? null
+                  : (preset) {
+                      if (preset != null) {
+                        onGenerationPresetChanged(preset);
+                      }
+                    },
+            ),
+            const SizedBox(height: 6),
+            const Text(
+              'FPSvideo no reduce el multiplicador elegido. Si la pantalla no '
+              'alcanza esa frecuencia, podría no mostrar cada frame generado.',
+              style: TextStyle(color: _mutedText, fontSize: 10, height: 1.4),
+            ),
+          ],
           const SizedBox(height: 14),
           Wrap(
             spacing: 10,
@@ -1435,7 +1493,7 @@ class _WindowSourceCard extends StatelessWidget {
           const SizedBox(height: 10),
           Text(
             captureMetrics?.generationPreviewRunning == true
-                ? 'Prueba experimental: estima movimiento por bloques y presenta un intermedio en una ventana D3D11 separada. Puede generar artefactos. Las llamadas Present por segundo no confirman refrescos únicos mostrados.'
+                ? 'Perfil ${generationPreset.label} · x${generationPreset.outputMultiplier}: estima movimiento en bloques de ${generationPreset.motionBlockSize}×${generationPreset.motionBlockSize}. Puede generar artefactos; la pantalla podría no mostrar cada llamada Present.'
                 : 'Los datos del monitor corresponden al momento de selección. Los fotogramas capturados se mantienen en GPU; la generación experimental aún no se ha iniciado.',
             style: TextStyle(color: _mutedText, fontSize: 10, height: 1.4),
           ),

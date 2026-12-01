@@ -57,6 +57,11 @@ void main(uint3 thread_id : SV_DispatchThreadID) {
 )";
 
 constexpr char kMotionEstimationShader[] = R"(
+cbuffer MotionParameters : register(b0) {
+  uint BlockSize;
+  uint3 Padding;
+};
+
 Texture2D<float4> PreviousFrame : register(t0);
 Texture2D<float4> CurrentFrame : register(t1);
 RWTexture2D<float4> MotionField : register(u0);
@@ -77,8 +82,10 @@ float BlockSad(uint2 origin, int2 displacement, uint width, uint height,
       continue;
     }
 
-    const int2 sample_offset =
-        int2((sample & 1) == 0 ? 4 : 12, (sample & 2) == 0 ? 4 : 12);
+    const int sample_near = max((int)BlockSize / 4, 1);
+    const int sample_far = max((int)(BlockSize * 3) / 4, sample_near + 1);
+    const int2 sample_offset = int2((sample & 1) == 0 ? sample_near : sample_far,
+                                    (sample & 2) == 0 ? sample_near : sample_far);
     const int2 current_coordinate = int2(origin) + sample_offset;
     const int2 previous_coordinate =
         clamp(current_coordinate - displacement, int2(0, 0), upper_bound);
@@ -102,32 +109,34 @@ void main(uint3 thread_id : SV_DispatchThreadID) {
     return;
   }
 
-  const uint2 block_origin = thread_id.xy * 16;
+  const uint2 block_origin = thread_id.xy * BlockSize;
   float4 current_luminance = 0.0;
   uint4 valid_samples = 0;
   uint sample_count = 0;
-  const int2 sample_0 = int2(block_origin) + int2(4, 4);
+  const int sample_near = max((int)BlockSize / 4, 1);
+  const int sample_far = max((int)(BlockSize * 3) / 4, sample_near + 1);
+  const int2 sample_0 = int2(block_origin) + int2(sample_near, sample_near);
   if (sample_0.x < (int)width && sample_0.y < (int)height) {
     current_luminance.x =
         Luminance(CurrentFrame.Load(int3(sample_0, 0)).rgb);
     valid_samples.x = 1;
     ++sample_count;
   }
-  const int2 sample_1 = int2(block_origin) + int2(12, 4);
+  const int2 sample_1 = int2(block_origin) + int2(sample_far, sample_near);
   if (sample_1.x < (int)width && sample_1.y < (int)height) {
     current_luminance.y =
         Luminance(CurrentFrame.Load(int3(sample_1, 0)).rgb);
     valid_samples.y = 1;
     ++sample_count;
   }
-  const int2 sample_2 = int2(block_origin) + int2(4, 12);
+  const int2 sample_2 = int2(block_origin) + int2(sample_near, sample_far);
   if (sample_2.x < (int)width && sample_2.y < (int)height) {
     current_luminance.z =
         Luminance(CurrentFrame.Load(int3(sample_2, 0)).rgb);
     valid_samples.z = 1;
     ++sample_count;
   }
-  const int2 sample_3 = int2(block_origin) + int2(12, 12);
+  const int2 sample_3 = int2(block_origin) + int2(sample_far, sample_far);
   if (sample_3.x < (int)width && sample_3.y < (int)height) {
     current_luminance.w =
         Luminance(CurrentFrame.Load(int3(sample_3, 0)).rgb);
@@ -174,7 +183,7 @@ constexpr char kGenerationPreviewShader[] = R"(
 cbuffer GenerationParameters : register(b0) {
   float2 FrameSize;
   float Alpha;
-  float Padding;
+  float MotionBlockSize;
 };
 
 Texture2D<float4> PreviousFrame : register(t0);
@@ -204,7 +213,8 @@ VertexOutput VertexMain(uint vertex_id : SV_VertexID) {
 float4 PixelMain(VertexOutput input) : SV_TARGET {
   const float2 uv = saturate(input.uv);
   const uint2 pixel = min(uint2(uv * FrameSize), uint2(FrameSize) - 1);
-  const float4 motion = MotionField.Load(int3(pixel / 16, 0));
+  const float4 motion =
+      MotionField.Load(int3(pixel / (uint)MotionBlockSize, 0));
   const float2 displacement = motion.xy / FrameSize;
   const float4 previous = PreviousFrame.SampleLevel(
       LinearClamp, uv - Alpha * displacement, 0.0);
@@ -250,41 +260,388 @@ class GenerationPreviewWindow final : public Win32Window {
   explicit GenerationPreviewWindow(std::function<void()> on_back)
       : on_back_(std::move(on_back)) {}
 
+  void SetResizeCallback(std::function<void()> on_resize) {
+    on_resize_ = std::move(on_resize);
+  }
+
  protected:
   bool OnCreate() override {
-    back_button_ = CreateWindowW(
-        L"BUTTON", L"Volver", WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, 20, 20,
-        112, 40, GetHandle(),
-        reinterpret_cast<HMENU>(static_cast<INT_PTR>(kBackButtonId)),
-        GetModuleHandle(nullptr), nullptr);
-    return back_button_ != nullptr;
+    back_button_ =
+        CreateOverlayButton(L"Volver", kBackButtonWidth, kBackButtonHeight);
+    fullscreen_button_ = CreateOverlayButton(
+        L"Pantalla completa", kFullscreenButtonSize, kFullscreenButtonSize);
+    if (back_button_ == nullptr || fullscreen_button_ == nullptr) {
+      return false;
+    }
+
+    if (!AttachButtonHandler(back_button_) ||
+        !AttachButtonHandler(fullscreen_button_)) {
+      return false;
+    }
+    ShowWindow(fullscreen_button_, SW_SHOW);
+    ShowWindow(back_button_, SW_HIDE);
+    PositionButtons(GetHandle());
+    return true;
+  }
+
+  void OnDestroy() override {
+    DestroyOverlayButton(back_button_);
+    DestroyOverlayButton(fullscreen_button_);
+    Win32Window::OnDestroy();
   }
 
   LRESULT MessageHandler(HWND window, UINT message, WPARAM wparam,
                          LPARAM lparam) noexcept override {
-    if (message == WM_COMMAND && LOWORD(wparam) == kBackButtonId &&
-        HIWORD(wparam) == BN_CLICKED) {
-      if (on_back_) {
-        on_back_();
-      }
-      ShowWindow(window, SW_HIDE);
+    if (message == WM_KEYDOWN && wparam == VK_ESCAPE && is_fullscreen_) {
+      LeaveFullscreen(window);
       return 0;
     }
 
-    if (message == WM_SIZE && back_button_) {
-      const bool maximized = wparam == SIZE_MAXIMIZED;
-      ShowWindow(back_button_, maximized ? SW_SHOW : SW_HIDE);
-      SetWindowPos(back_button_, nullptr, 20, 20, 112, 40,
-                   SWP_NOZORDER | SWP_NOACTIVATE);
+    if ((message == WM_SIZE || message == WM_MOVE) && fullscreen_button_ &&
+        back_button_) {
+      const bool show_back = is_fullscreen_ || IsZoomed(window);
+      ShowWindow(fullscreen_button_, SW_SHOW);
+      ShowWindow(back_button_, show_back ? SW_SHOW : SW_HIDE);
+      SetWindowTextW(fullscreen_button_,
+                     is_fullscreen_ ? L"Salir de pantalla completa"
+                                    : L"Pantalla completa");
+      InvalidateRect(fullscreen_button_, nullptr, FALSE);
+      InvalidateRect(back_button_, nullptr, FALSE);
+      PositionButtons(window);
+      if (message == WM_SIZE && on_resize_) {
+        on_resize_();
+      }
     }
 
     return Win32Window::MessageHandler(window, message, wparam, lparam);
   }
 
  private:
-  static constexpr int kBackButtonId = 1001;
+  static constexpr int kBackButtonWidth = 112;
+  static constexpr int kBackButtonHeight = 40;
+  static constexpr int kFullscreenButtonSize = 48;
+  static constexpr int kOverlayMargin = 20;
+  static constexpr wchar_t kOwnerProperty[] =
+      L"FPSvideo.GenerationPreview.Owner";
+
+  static LRESULT CALLBACK OverlayButtonProcedure(HWND button, UINT message,
+                                                  WPARAM wparam,
+                                                  LPARAM lparam) {
+    auto* owner = reinterpret_cast<GenerationPreviewWindow*>(
+        GetPropW(button, kOwnerProperty));
+    if (owner == nullptr || owner->button_window_proc_ == nullptr) {
+      return DefWindowProcW(button, message, wparam, lparam);
+    }
+
+    if (message == WM_PAINT) {
+      owner->PaintOverlayButton(button);
+      return 0;
+    }
+    if (message == WM_ERASEBKGND) {
+      return 1;
+    }
+    if (message == WM_MOUSEMOVE) {
+      owner->SetButtonHover(button, true);
+      TRACKMOUSEEVENT tracking{};
+      tracking.cbSize = sizeof(tracking);
+      tracking.dwFlags = TME_LEAVE;
+      tracking.hwndTrack = button;
+      TrackMouseEvent(&tracking);
+      return 0;
+    }
+    if (message == WM_MOUSELEAVE) {
+      owner->SetButtonHover(button, false);
+      return 0;
+    }
+    if (message == WM_CAPTURECHANGED) {
+      owner->SetButtonPressed(button, false);
+      return 0;
+    }
+    if (message == WM_LBUTTONDOWN) {
+      SetCapture(button);
+      owner->SetButtonPressed(button, true);
+      return 0;
+    }
+    if (message == WM_LBUTTONUP) {
+      const bool was_pressed = GetCapture() == button;
+      if (was_pressed) {
+        ReleaseCapture();
+      }
+      owner->SetButtonPressed(button, false);
+      POINT point{static_cast<SHORT>(LOWORD(lparam)),
+                  static_cast<SHORT>(HIWORD(lparam))};
+      RECT client_area{};
+      if (was_pressed && GetClientRect(button, &client_area) &&
+          PtInRect(&client_area, point)) {
+        owner->NotifyButtonClicked(button);
+      }
+      return 0;
+    }
+    if (message == BM_CLICK) {
+      owner->NotifyButtonClicked(button);
+      return 0;
+    }
+    return CallWindowProcW(owner->button_window_proc_, button, message, wparam,
+                           lparam);
+  }
+
+  bool AttachButtonHandler(HWND button) {
+    if (!SetPropW(button, kOwnerProperty, this)) {
+      return false;
+    }
+
+    const LONG_PTR previous_procedure = SetWindowLongPtr(
+        button, GWLP_WNDPROC,
+        reinterpret_cast<LONG_PTR>(&OverlayButtonProcedure));
+    if (previous_procedure == 0) {
+      RemovePropW(button, kOwnerProperty);
+      return false;
+    }
+
+    button_window_proc_ = reinterpret_cast<WNDPROC>(previous_procedure);
+    return true;
+  }
+
+  void SetButtonHover(HWND button, bool hovered) {
+    bool& current_state =
+        button == fullscreen_button_ ? fullscreen_hovered_ : back_hovered_;
+    if (current_state == hovered) {
+      return;
+    }
+
+    current_state = hovered;
+    InvalidateRect(button, nullptr, FALSE);
+  }
+
+  void SetButtonPressed(HWND button, bool pressed) {
+    bool& current_state =
+        button == fullscreen_button_ ? fullscreen_pressed_ : back_pressed_;
+    if (current_state == pressed) {
+      return;
+    }
+
+    current_state = pressed;
+    InvalidateRect(button, nullptr, FALSE);
+  }
+
+  void PaintOverlayButton(HWND button) {
+    PAINTSTRUCT paint{};
+    HDC device_context = BeginPaint(button, &paint);
+    RECT bounds{};
+    GetClientRect(button, &bounds);
+    const bool is_fullscreen_button = button == fullscreen_button_;
+    const bool hovered =
+        is_fullscreen_button ? fullscreen_hovered_ : back_hovered_;
+    const bool pressed =
+        is_fullscreen_button ? fullscreen_pressed_ : back_pressed_;
+    const COLORREF background =
+        pressed ? RGB(68, 68, 68)
+                : hovered ? RGB(48, 48, 48) : RGB(24, 24, 24);
+    HBRUSH background_brush = CreateSolidBrush(background);
+    FillRect(device_context, &bounds, background_brush);
+    DeleteObject(background_brush);
+
+    HPEN icon_pen = CreatePen(PS_SOLID, 2, RGB(255, 255, 255));
+    HGDIOBJ previous_pen = SelectObject(device_context, icon_pen);
+    if (is_fullscreen_button) {
+      DrawFullscreenIcon(device_context, is_fullscreen_);
+    } else {
+      DrawBackButton(device_context, bounds);
+    }
+    SelectObject(device_context, previous_pen);
+    DeleteObject(icon_pen);
+    EndPaint(button, &paint);
+  }
+
+  static void DrawFullscreenIcon(HDC device_context, bool is_fullscreen) {
+    const int left = 13;
+    const int top = 13;
+    const int right = 35;
+    const int bottom = 35;
+    const int arm = 7;
+
+    if (is_fullscreen) {
+      MoveToEx(device_context, left + arm, top, nullptr);
+      LineTo(device_context, left + arm, top + arm);
+      LineTo(device_context, left, top + arm);
+      MoveToEx(device_context, right - arm, top, nullptr);
+      LineTo(device_context, right - arm, top + arm);
+      LineTo(device_context, right, top + arm);
+      MoveToEx(device_context, left + arm, bottom, nullptr);
+      LineTo(device_context, left + arm, bottom - arm);
+      LineTo(device_context, left, bottom - arm);
+      MoveToEx(device_context, right - arm, bottom, nullptr);
+      LineTo(device_context, right - arm, bottom - arm);
+      LineTo(device_context, right, bottom - arm);
+      return;
+    }
+
+    MoveToEx(device_context, left, top + arm, nullptr);
+    LineTo(device_context, left, top);
+    LineTo(device_context, left + arm, top);
+    MoveToEx(device_context, right - arm, top, nullptr);
+    LineTo(device_context, right, top);
+    LineTo(device_context, right, top + arm);
+    MoveToEx(device_context, left, bottom - arm, nullptr);
+    LineTo(device_context, left, bottom);
+    LineTo(device_context, left + arm, bottom);
+    MoveToEx(device_context, right - arm, bottom, nullptr);
+    LineTo(device_context, right, bottom);
+    LineTo(device_context, right, bottom - arm);
+  }
+
+  static void DrawBackButton(HDC device_context, const RECT& bounds) {
+    SetBkMode(device_context, TRANSPARENT);
+    SetTextColor(device_context, RGB(255, 255, 255));
+    MoveToEx(device_context, 28, 20, nullptr);
+    LineTo(device_context, 17, 20);
+    LineTo(device_context, 23, 14);
+    MoveToEx(device_context, 17, 20, nullptr);
+    LineTo(device_context, 23, 26);
+
+    HFONT font = CreateFontW(-15, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                             CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                             DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    if (font != nullptr) {
+      HGDIOBJ previous_font = SelectObject(device_context, font);
+      RECT text_bounds = bounds;
+      text_bounds.left = 38;
+      DrawTextW(device_context, L"Volver", -1, &text_bounds,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+      SelectObject(device_context, previous_font);
+      DeleteObject(font);
+    }
+  }
+
+  void DestroyOverlayButton(HWND& button) {
+    if (button != nullptr) {
+      DestroyWindow(button);
+      button = nullptr;
+    }
+  }
+
+  HWND CreateOverlayButton(const wchar_t* accessible_name, int width,
+                           int height) {
+    HWND button = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"BUTTON",
+        accessible_name, WS_POPUP | WS_TABSTOP | BS_PUSHBUTTON, 0, 0, width,
+        height, GetHandle(), nullptr, GetModuleHandle(nullptr), nullptr);
+    if (button == nullptr) {
+      return nullptr;
+    }
+
+    HRGN region = CreateRoundRectRgn(0, 0, width + 1, height + 1, 10, 10);
+    if (region == nullptr || SetWindowRgn(button, region, TRUE) == 0) {
+      if (region != nullptr) {
+        DeleteObject(region);
+      }
+      DestroyWindow(button);
+      return nullptr;
+    }
+    return button;
+  }
+
+  void NotifyButtonClicked(HWND button) {
+    if (button == fullscreen_button_) {
+      if (is_fullscreen_) {
+        LeaveFullscreen(GetHandle());
+      } else {
+        EnterFullscreen(GetHandle());
+      }
+      return;
+    }
+
+    if (button == back_button_) {
+      if (on_back_) {
+        on_back_();
+      }
+      ShowWindow(back_button_, SW_HIDE);
+      ShowWindow(fullscreen_button_, SW_HIDE);
+      ShowWindow(GetHandle(), SW_HIDE);
+    }
+  }
+
+  void PositionButtons(HWND window) {
+    RECT client_area{};
+    if (!GetClientRect(window, &client_area)) {
+      return;
+    }
+
+    POINT back_origin{kOverlayMargin, kOverlayMargin};
+    POINT fullscreen_origin{
+        client_area.right - kOverlayMargin - kFullscreenButtonSize,
+        client_area.bottom - kOverlayMargin - kFullscreenButtonSize};
+    if (!ClientToScreen(window, &back_origin) ||
+        !ClientToScreen(window, &fullscreen_origin)) {
+      return;
+    }
+
+    SetWindowPos(back_button_, HWND_TOP, back_origin.x, back_origin.y,
+                 kBackButtonWidth, kBackButtonHeight, SWP_NOACTIVATE);
+    SetWindowPos(fullscreen_button_, HWND_TOP, fullscreen_origin.x,
+                 fullscreen_origin.y, kFullscreenButtonSize,
+                 kFullscreenButtonSize, SWP_NOACTIVATE);
+  }
+
+  void EnterFullscreen(HWND window) {
+    if (is_fullscreen_) {
+      return;
+    }
+
+    WINDOWPLACEMENT placement{};
+    placement.length = sizeof(placement);
+    if (!GetWindowPlacement(window, &placement)) {
+      return;
+    }
+
+    const HMONITOR monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO monitor_info{};
+    monitor_info.cbSize = sizeof(monitor_info);
+    if (!GetMonitorInfo(monitor, &monitor_info)) {
+      return;
+    }
+
+    windowed_placement_ = placement;
+    windowed_style_ = GetWindowLongPtr(window, GWL_STYLE);
+    is_fullscreen_ = true;
+    SetWindowLongPtr(window, GWL_STYLE,
+                     (windowed_style_ & ~WS_OVERLAPPEDWINDOW) | WS_POPUP);
+    const RECT& bounds = monitor_info.rcMonitor;
+    if (!SetWindowPos(window, HWND_TOP, bounds.left, bounds.top,
+                      bounds.right - bounds.left, bounds.bottom - bounds.top,
+                      SWP_FRAMECHANGED | SWP_NOOWNERZORDER)) {
+      is_fullscreen_ = false;
+      SetWindowLongPtr(window, GWL_STYLE, windowed_style_);
+      SetWindowPlacement(window, &windowed_placement_);
+    }
+  }
+
+  void LeaveFullscreen(HWND window) {
+    if (!is_fullscreen_) {
+      return;
+    }
+
+    is_fullscreen_ = false;
+    SetWindowLongPtr(window, GWL_STYLE, windowed_style_);
+    SetWindowPlacement(window, &windowed_placement_);
+    SetWindowPos(window, nullptr, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
+                     SWP_FRAMECHANGED);
+  }
+
   std::function<void()> on_back_;
+  std::function<void()> on_resize_;
+  WNDPROC button_window_proc_ = nullptr;
+  HWND fullscreen_button_ = nullptr;
   HWND back_button_ = nullptr;
+  LONG_PTR windowed_style_ = 0;
+  WINDOWPLACEMENT windowed_placement_{};
+  bool is_fullscreen_ = false;
+  bool fullscreen_hovered_ = false;
+  bool fullscreen_pressed_ = false;
+  bool back_hovered_ = false;
+  bool back_pressed_ = false;
 };
 
 struct GenerationPreview {
@@ -303,6 +660,9 @@ struct GenerationPreview {
   Microsoft::WRL::ComPtr<ID3D11SamplerState> sampler;
   UINT output_width = 0;
   UINT output_height = 0;
+  unsigned long long window_size_version = 0;
+  UINT motion_block_size = 16;
+  int output_multiplier = 2;
   bool running = false;
   unsigned long long generated_frames = 0;
   unsigned long long presented_frames = 0;
@@ -316,8 +676,52 @@ struct GenerationParameters {
   float frame_width;
   float frame_height;
   float alpha;
-  float padding;
+  float motion_block_size;
 };
+
+struct MotionEstimationParameters {
+  UINT block_size;
+  UINT padding[3];
+};
+
+HRESULT CreateMotionFieldResources(
+    ID3D11Device* device, UINT frame_width, UINT frame_height,
+    UINT block_size,
+    Microsoft::WRL::ComPtr<ID3D11Texture2D>& motion_field_texture,
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>& motion_field_view,
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView>& motion_field_uav) {
+  motion_field_texture.Reset();
+  motion_field_view.Reset();
+  motion_field_uav.Reset();
+
+  D3D11_TEXTURE2D_DESC description{};
+  description.Width = (frame_width + block_size - 1) / block_size;
+  description.Height = (frame_height + block_size - 1) / block_size;
+  description.MipLevels = 1;
+  description.ArraySize = 1;
+  description.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+  description.SampleDesc.Count = 1;
+  description.Usage = D3D11_USAGE_DEFAULT;
+  description.BindFlags =
+      D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+
+  HRESULT result = device->CreateTexture2D(
+      &description, nullptr, &motion_field_texture);
+  if (SUCCEEDED(result)) {
+    result = device->CreateShaderResourceView(
+        motion_field_texture.Get(), nullptr, &motion_field_view);
+  }
+  if (SUCCEEDED(result)) {
+    result = device->CreateUnorderedAccessView(
+        motion_field_texture.Get(), nullptr, &motion_field_uav);
+  }
+  if (FAILED(result)) {
+    motion_field_texture.Reset();
+    motion_field_view.Reset();
+    motion_field_uav.Reset();
+  }
+  return result;
+}
 
 void ReleaseGenerationResources(GenerationPreview& preview) {
   preview.running = false;
@@ -345,15 +749,19 @@ void ReleaseGenerationPreview(GenerationPreview& preview) {
 
 bool CreateGenerationPreview(ID3D11Device* device, int frame_width,
                              int frame_height, DXGI_FORMAT frame_format,
+                             UINT motion_block_size, int output_multiplier,
                              GenerationPreview& preview,
                              std::string* error,
-                             std::function<void()> on_back) {
+                             std::function<void()> on_back,
+                             std::function<void()> on_resize) {
   ReleaseGenerationPreview(preview);
   preview.error.clear();
   preview.generated_frames = 0;
   preview.presented_frames = 0;
   preview.frames_per_second = 0;
   preview.cpu_ms = 0;
+  preview.motion_block_size = motion_block_size;
+  preview.output_multiplier = output_multiplier;
   preview.present_times.clear();
 
   preview.window = std::make_unique<GenerationPreviewWindow>(
@@ -369,6 +777,7 @@ bool CreateGenerationPreview(ID3D11Device* device, int frame_width,
     return false;
   }
   preview.window->Show();
+  preview.window->SetResizeCallback(std::move(on_resize));
 
   const RECT client_area = preview.window->GetClientArea();
   preview.output_width =
@@ -450,9 +859,11 @@ bool CreateGenerationPreview(ID3D11Device* device, int frame_width,
 
   D3D11_TEXTURE2D_DESC motion_description{};
   motion_description.Width =
-      (static_cast<UINT>(frame_width) + 15) / 16;
+      (static_cast<UINT>(frame_width) + motion_block_size - 1) /
+      motion_block_size;
   motion_description.Height =
-      (static_cast<UINT>(frame_height) + 15) / 16;
+      (static_cast<UINT>(frame_height) + motion_block_size - 1) /
+      motion_block_size;
   motion_description.MipLevels = 1;
   motion_description.ArraySize = 1;
   motion_description.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
@@ -528,6 +939,45 @@ bool CreateGenerationPreview(ID3D11Device* device, int frame_width,
   return true;
 }
 
+HRESULT ResizeGenerationPreview(ID3D11Device* device,
+                                GenerationPreview& preview,
+                                bool* output_ready) {
+  *output_ready = false;
+  const RECT client_area = preview.window->GetClientArea();
+  const UINT width =
+      static_cast<UINT>(client_area.right - client_area.left);
+  const UINT height =
+      static_cast<UINT>(client_area.bottom - client_area.top);
+  if (width == 0 || height == 0) {
+    return S_OK;
+  }
+  if (width == preview.output_width && height == preview.output_height &&
+      preview.render_target) {
+    *output_ready = true;
+    return S_OK;
+  }
+
+  preview.render_target.Reset();
+  HRESULT result = preview.swap_chain->ResizeBuffers(
+      0, width, height, DXGI_FORMAT_UNKNOWN, 0);
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> back_buffer;
+  if (SUCCEEDED(result)) {
+    result = preview.swap_chain->GetBuffer(0, IID_PPV_ARGS(&back_buffer));
+  }
+  if (SUCCEEDED(result)) {
+    result = device->CreateRenderTargetView(
+        back_buffer.Get(), nullptr, &preview.render_target);
+  }
+  if (FAILED(result)) {
+    return result;
+  }
+
+  preview.output_width = width;
+  preview.output_height = height;
+  *output_ready = true;
+  return S_OK;
+}
+
 void RenderGenerationFrame(ID3D11DeviceContext* context,
                            GenerationPreview& preview,
                            ID3D11ShaderResourceView* previous_frame,
@@ -536,15 +986,22 @@ void RenderGenerationFrame(ID3D11DeviceContext* context,
                            int frame_width, int frame_height, float alpha) {
   const GenerationParameters parameters{
       static_cast<float>(frame_width), static_cast<float>(frame_height), alpha,
-      0.0f};
+      static_cast<float>(preview.motion_block_size)};
   context->UpdateSubresource(preview.parameters.Get(), 0, nullptr, &parameters,
                              0, 0);
 
+  const float scale = std::min(
+      static_cast<float>(preview.output_width) / frame_width,
+      static_cast<float>(preview.output_height) / frame_height);
+  const float viewport_width = frame_width * scale;
+  const float viewport_height = frame_height * scale;
+  const float clear_color[] = {0.0f, 0.0f, 0.0f, 1.0f};
+  context->ClearRenderTargetView(preview.render_target.Get(), clear_color);
   const D3D11_VIEWPORT viewport{
-      0.0f,
-      0.0f,
-      static_cast<float>(preview.output_width),
-      static_cast<float>(preview.output_height),
+      (static_cast<float>(preview.output_width) - viewport_width) / 2.0f,
+      (static_cast<float>(preview.output_height) - viewport_height) / 2.0f,
+      viewport_width,
+      viewport_height,
       0.0f,
       1.0f,
   };
@@ -782,6 +1239,7 @@ struct WindowCaptureSession::State {
   int height = 0;
   int gpu_resource_width = 0;
   int gpu_resource_height = 0;
+  UINT motion_block_size = 16;
   DXGI_FORMAT gpu_resource_format = DXGI_FORMAT_UNKNOWN;
   bool gpu_resource_setup_attempted = false;
   size_t next_gpu_texture_index = 0;
@@ -798,6 +1256,7 @@ struct WindowCaptureSession::State {
   Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> motion_field_view;
   Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> motion_field_uav;
   Microsoft::WRL::ComPtr<ID3D11ComputeShader> motion_estimation_shader;
+  Microsoft::WRL::ComPtr<ID3D11Buffer> motion_estimation_parameters;
   std::deque<FrameSample> recent_frames;
 };
 
@@ -851,6 +1310,15 @@ WindowCaptureSession::WindowCaptureSession(HWND window)
         motion_shader_bytecode->GetBufferPointer(),
         motion_shader_bytecode->GetBufferSize(), nullptr,
         &state_->motion_estimation_shader);
+  }
+  if (SUCCEEDED(motion_shader_result)) {
+    D3D11_BUFFER_DESC parameters_description{};
+    parameters_description.ByteWidth = sizeof(MotionEstimationParameters);
+    parameters_description.Usage = D3D11_USAGE_DEFAULT;
+    parameters_description.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    motion_shader_result = state_->d3d_device->CreateBuffer(
+        &parameters_description, nullptr,
+        &state_->motion_estimation_parameters);
   }
   if (FAILED(motion_shader_result)) {
     state_->gpu_pipeline_error =
@@ -1031,35 +1499,13 @@ WindowCaptureSession::WindowCaptureSession(HWND window)
                     &state->difference_view);
               }
               if (SUCCEEDED(create_result) &&
-                  state->motion_estimation_shader) {
-                D3D11_TEXTURE2D_DESC motion_field_description{};
-                motion_field_description.Width =
-                    (processing_description.Width + 15) / 16;
-                motion_field_description.Height =
-                    (processing_description.Height + 15) / 16;
-                motion_field_description.MipLevels = 1;
-                motion_field_description.ArraySize = 1;
-                motion_field_description.Format =
-                    DXGI_FORMAT_R32G32B32A32_FLOAT;
-                motion_field_description.SampleDesc.Count = 1;
-                motion_field_description.Usage = D3D11_USAGE_DEFAULT;
-                motion_field_description.BindFlags =
-                    D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
-                create_result = state->d3d_device->CreateTexture2D(
-                    &motion_field_description, nullptr,
-                    &state->motion_field_texture);
-              }
-              if (SUCCEEDED(create_result) &&
-                  state->motion_estimation_shader) {
-                create_result = state->d3d_device->CreateShaderResourceView(
-                    state->motion_field_texture.Get(), nullptr,
-                    &state->motion_field_view);
-              }
-              if (SUCCEEDED(create_result) &&
-                  state->motion_estimation_shader) {
-                create_result = state->d3d_device->CreateUnorderedAccessView(
-                    state->motion_field_texture.Get(), nullptr,
-                    &state->motion_field_uav);
+                  state->motion_estimation_shader &&
+                  state->motion_estimation_parameters) {
+                create_result = CreateMotionFieldResources(
+                    state->d3d_device.Get(), processing_description.Width,
+                    processing_description.Height, state->motion_block_size,
+                    state->motion_field_texture, state->motion_field_view,
+                    state->motion_field_uav);
               }
               if (FAILED(create_result)) {
                 state->gpu_frame_textures = {};
@@ -1157,8 +1603,17 @@ WindowCaptureSession::WindowCaptureSession(HWND window)
               }
               if (state->gpu_frames_ready >= 2 &&
                   state->motion_estimation_shader &&
+                  state->motion_estimation_parameters &&
                   state->gpu_frame_views[0] && state->gpu_frame_views[1] &&
                   state->motion_field_uav) {
+                const MotionEstimationParameters parameters{
+                    state->motion_block_size, {0, 0, 0}};
+                state->context->UpdateSubresource(
+                    state->motion_estimation_parameters.Get(), 0, nullptr,
+                    &parameters, 0, 0);
+                ID3D11Buffer* parameter_buffers[] = {
+                    state->motion_estimation_parameters.Get()};
+                state->context->CSSetConstantBuffers(0, 1, parameter_buffers);
                 ID3D11ShaderResourceView* input_views[] = {
                     state->gpu_frame_views[1 - write_index].Get(),
                     state->gpu_frame_views[write_index].Get(),
@@ -1175,9 +1630,16 @@ WindowCaptureSession::WindowCaptureSession(HWND window)
                   state->context->End(
                       state->gpu_timing_queries.motion_start.Get());
                 }
-                state->context->Dispatch(
-                    (processing_description.Width + 127) / 128,
-                    (processing_description.Height + 127) / 128, 1);
+                const UINT field_width =
+                    (processing_description.Width + state->motion_block_size -
+                     1) /
+                    state->motion_block_size;
+                const UINT field_height =
+                    (processing_description.Height + state->motion_block_size -
+                     1) /
+                    state->motion_block_size;
+                state->context->Dispatch((field_width + 7) / 8,
+                                         (field_height + 7) / 8, 1);
                 if (measure_gpu_work) {
                   state->context->End(
                       state->gpu_timing_queries.motion_end.Get());
@@ -1186,9 +1648,12 @@ WindowCaptureSession::WindowCaptureSession(HWND window)
                     nullptr, nullptr,
                 };
                 ID3D11UnorderedAccessView* null_output_views[] = {nullptr};
+                ID3D11Buffer* null_parameter_buffers[] = {nullptr};
                 state->context->CSSetShaderResources(0, 2, null_input_views);
                 state->context->CSSetUnorderedAccessViews(
                     0, 1, null_output_views, nullptr);
+                state->context->CSSetConstantBuffers(
+                    0, 1, null_parameter_buffers);
                 state->context->CSSetShader(nullptr, nullptr, 0);
                 ++state->gpu_motion_estimates;
                 state->gpu_motion_field_ready = true;
@@ -1252,78 +1717,92 @@ void WindowCaptureSession::RunGenerationPreviewWorker() {
   const auto state = state_;
   std::unique_lock<std::mutex> lock(state->mutex);
   unsigned long long processed_version = 0;
+  unsigned long long processed_window_size_version =
+      state->generation_preview.window_size_version;
 
   while (true) {
     state->generation_condition.wait(lock, [&] {
       return state->generation_thread_stop ||
              (state->generation_preview.running &&
-              state->generation_frame_version > processed_version);
+              (state->generation_frame_version > processed_version ||
+               state->generation_preview.window_size_version >
+                   processed_window_size_version));
     });
     if (state->generation_thread_stop ||
         !state->generation_preview.running) {
       break;
     }
 
+    const bool has_new_frame =
+        state->generation_frame_version > processed_version;
     processed_version = state->generation_frame_version;
-    const size_t current_index = 1 - state->next_gpu_texture_index;
-    const size_t previous_index = state->next_gpu_texture_index;
+    processed_window_size_version =
+        state->generation_preview.window_size_version;
     auto& preview = state->generation_preview;
-    const auto copy_and_render_started = std::chrono::steady_clock::now();
-    state->context->CopyResource(
-        preview.previous_frame.Get(),
-        state->gpu_frame_textures[previous_index].Get());
-    state->context->CopyResource(
-        preview.current_frame.Get(),
-        state->gpu_frame_textures[current_index].Get());
-    state->context->CopyResource(preview.motion_field.Get(),
-                                 state->motion_field_texture.Get());
-    RenderGenerationFrame(
-        state->context.Get(), preview, preview.previous_frame_view.Get(),
-        preview.current_frame_view.Get(), preview.motion_field_view.Get(),
-        state->gpu_resource_width, state->gpu_resource_height, 0.0f);
-    const double first_render_cpu_ms =
-        std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - copy_and_render_started)
-            .count();
+    bool output_ready = false;
+    const HRESULT resize_result =
+        ResizeGenerationPreview(state->d3d_device.Get(), preview,
+                                &output_ready);
+    if (FAILED(resize_result)) {
+      preview.running = false;
+      state->generation_thread_stop = true;
+      preview.error = "No se pudo ajustar el tamaño de la vista previa.";
+      break;
+    }
+    if (!output_ready || (!has_new_frame && processed_version == 0)) {
+      continue;
+    }
+
+    if (has_new_frame) {
+      const size_t current_index = 1 - state->next_gpu_texture_index;
+      const size_t previous_index = state->next_gpu_texture_index;
+      state->context->CopyResource(
+          preview.previous_frame.Get(),
+          state->gpu_frame_textures[previous_index].Get());
+      state->context->CopyResource(
+          preview.current_frame.Get(),
+          state->gpu_frame_textures[current_index].Get());
+      state->context->CopyResource(preview.motion_field.Get(),
+                                   state->motion_field_texture.Get());
+    }
     Microsoft::WRL::ComPtr<IDXGISwapChain1> swap_chain = preview.swap_chain;
+    double render_cpu_ms = 0;
+    const int frames_to_render = has_new_frame ? preview.output_multiplier : 1;
+    for (int output_index = 0; output_index < frames_to_render;
+         ++output_index) {
+      if (state->generation_thread_stop || !preview.running) {
+        break;
+      }
 
-    lock.unlock();
-    HRESULT present_result = PresentGenerationFrame(swap_chain.Get());
-    lock.lock();
-    if (FAILED(present_result)) {
-      preview.running = false;
-      state->generation_thread_stop = true;
-      preview.error = "La ventana de generación dejó de presentar frames.";
-      break;
+      const auto render_started = std::chrono::steady_clock::now();
+      const float alpha = has_new_frame
+                              ? static_cast<float>(output_index) /
+                                    preview.output_multiplier
+                              : 0.0f;
+      RenderGenerationFrame(
+          state->context.Get(), preview, preview.previous_frame_view.Get(),
+          preview.current_frame_view.Get(), preview.motion_field_view.Get(),
+          state->gpu_resource_width, state->gpu_resource_height, alpha);
+      render_cpu_ms += std::chrono::duration<double, std::milli>(
+                           std::chrono::steady_clock::now() - render_started)
+                           .count();
+
+      lock.unlock();
+      const HRESULT present_result = PresentGenerationFrame(swap_chain.Get());
+      lock.lock();
+      if (FAILED(present_result)) {
+        preview.running = false;
+        state->generation_thread_stop = true;
+        preview.error = "La ventana de generación dejó de presentar frames.";
+        break;
+      }
+
+      RecordPresentedFrame(preview);
+      if (has_new_frame && output_index > 0) {
+        ++preview.generated_frames;
+      }
     }
-    RecordPresentedFrame(preview);
-    if (state->generation_thread_stop || !preview.running) {
-      break;
-    }
-
-    const auto intermediate_render_started = std::chrono::steady_clock::now();
-    RenderGenerationFrame(
-        state->context.Get(), preview, preview.previous_frame_view.Get(),
-        preview.current_frame_view.Get(), preview.motion_field_view.Get(),
-        state->gpu_resource_width, state->gpu_resource_height, 0.5f);
-    const double intermediate_render_cpu_ms =
-        std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - intermediate_render_started)
-            .count();
-
-    lock.unlock();
-    present_result = PresentGenerationFrame(swap_chain.Get());
-    lock.lock();
-    if (FAILED(present_result)) {
-      preview.running = false;
-      state->generation_thread_stop = true;
-      preview.error = "La ventana de generación dejó de presentar frames.";
-      break;
-    }
-
-    RecordPresentedFrame(preview);
-    ++preview.generated_frames;
-    preview.cpu_ms = first_render_cpu_ms + intermediate_render_cpu_ms;
+    preview.cpu_ms = render_cpu_ms;
   }
 }
 
@@ -1382,7 +1861,8 @@ void WindowCaptureSession::Stop() {
   item_ = nullptr;
 }
 
-bool WindowCaptureSession::StartGenerationPreview(std::string* error) {
+bool WindowCaptureSession::StartGenerationPreview(
+    FrameGenerationPreset preset, std::string* error) {
   StopGenerationPreviewWorker();
   std::lock_guard<std::mutex> lock(state_->mutex);
   if (!state_->running) {
@@ -1395,21 +1875,48 @@ bool WindowCaptureSession::StartGenerationPreview(std::string* error) {
   }
   if (!state_->temporal_difference_shader ||
       !state_->motion_estimation_shader ||
+      !state_->motion_estimation_parameters ||
       !state_->motion_field_view || !state_->motion_field_uav) {
     *error = "No están disponibles los shaders de generación de movimiento.";
     return false;
   }
 
+  const UINT requested_block_size =
+      preset == FrameGenerationPreset::kPerformance ? 16 : 8;
+  if (state_->motion_block_size != requested_block_size) {
+    const HRESULT result = CreateMotionFieldResources(
+        state_->d3d_device.Get(),
+        static_cast<UINT>(state_->gpu_resource_width),
+        static_cast<UINT>(state_->gpu_resource_height), requested_block_size,
+        state_->motion_field_texture, state_->motion_field_view,
+        state_->motion_field_uav);
+    if (FAILED(result)) {
+      state_->gpu_pipeline_error =
+          "No se pudo crear el campo de movimiento para este perfil.";
+      *error = state_->gpu_pipeline_error;
+      return false;
+    }
+    state_->motion_block_size = requested_block_size;
+    state_->gpu_motion_field_ready = false;
+  }
+
+  const int output_multiplier =
+      preset == FrameGenerationPreset::kUltra ? 3 : 2;
   state_->generation_thread_stop = false;
   state_->generation_frame_version = 0;
   const auto state = state_;
   if (!CreateGenerationPreview(
       state->d3d_device.Get(), state->gpu_resource_width,
       state->gpu_resource_height, state->gpu_resource_format,
+      requested_block_size, output_multiplier,
       state->generation_preview, error, [state] {
         std::lock_guard<std::mutex> lock(state->mutex);
         state->generation_preview.running = false;
         state->generation_thread_stop = true;
+        state->generation_condition.notify_all();
+      }, [state] {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        ++state->generation_preview.window_size_version;
         state->generation_condition.notify_all();
       })) {
     return false;

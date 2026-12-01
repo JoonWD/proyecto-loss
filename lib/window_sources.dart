@@ -1,5 +1,20 @@
 import 'package:flutter/services.dart';
 
+enum FrameGenerationPreset {
+  performance,
+  balanced,
+  ultra;
+
+  int get outputMultiplier => this == ultra ? 3 : 2;
+  int get motionBlockSize => this == performance ? 16 : 8;
+
+  String get label => switch (this) {
+    performance => 'Rendimiento',
+    balanced => 'Equilibrado',
+    ultra => 'Ultra',
+  };
+}
+
 class WindowSource {
   const WindowSource({
     required this.id,
@@ -114,9 +129,12 @@ class WindowSourceService {
     return WindowCaptureMetrics.fromMap(response);
   }
 
-  Future<WindowCaptureMetrics> startGenerationPreview() async {
+  Future<WindowCaptureMetrics> startGenerationPreview(
+    FrameGenerationPreset preset,
+  ) async {
     final response = await _channel.invokeMapMethod<Object?, Object?>(
       'startGenerationPreview',
+      {'preset': preset.name},
     );
     if (response == null) {
       throw PlatformException(

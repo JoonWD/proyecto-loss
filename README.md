@@ -16,13 +16,14 @@ resolución y una tendencia de los FPS capturados durante los últimos 30 segund
 La medición usa las marcas de tiempo del compositor de Windows; puede diferir
 del contador interno de FPS que muestra un juego. Los fotogramas permanecen en
 GPU mediante dos buffers D3D11 consecutivos, independientes de la vista previa
-de Flutter y sin lectura de píxeles a la CPU. Los shaders de cómputo calculan
+de Flutter y sin lectura de píxeles a la CPU. los shaders de cómputo calculan
 la diferencia por píxel y una estimación inicial de movimiento por bloques;
 ambos resultados permanecen en texturas GPU. La estimación compara bloques de
-16 × 16 píxeles con cuatro muestras de luminancia y búsqueda entera completa
-hasta ±8 píxeles. Una prueba nativa ejecuta el mismo shader en D3D11 y valida
-desplazamientos sintéticos y escenas estáticas; todavía falta validar imágenes
-reales y el campo no constituye por sí solo un método de interpolación robusto.
+16 × 16 o 8 × 8 píxeles con cuatro muestras de luminancia y búsqueda entera
+completa hasta ±8 píxeles. Una prueba nativa ejecuta el mismo shader en D3D11 y
+valida desplazamientos sintéticos y escenas estáticas; todavía falta validar
+imágenes reales y el campo no constituye por sí solo un método de interpolación
+robusto.
 En sistemas compatibles, el cursor del sistema se excluye; los cambios visuales
 de la aplicación provocados por el mouse (como controles o efectos al pasar por
 encima) sí cuentan como fotogramas. La generación de cuadros intermedios sigue
@@ -98,15 +99,34 @@ llamadas `Present` exitosas por segundo. Las últimas muestras GPU fueron
 de CPU de preparación de salida fue 0.14 ms. Son lecturas de una sesión, no
 promedios ni garantía de rendimiento en otros equipos.
 
-La estimación SAD usa cuatro muestras por bloque de 16 × 16 y busca
-desplazamientos hasta ±8 píxeles. La salida puede contener artefactos, en
-especial con oclusiones, movimiento rápido o cambios de escena. La métrica
+Elige uno de los perfiles antes de iniciar la generación:
+
+- **Rendimiento**: genera un intermedio (x2) y estima movimiento en bloques de
+  16 × 16 píxeles.
+- **Equilibrado**: genera un intermedio (x2) y estima movimiento en bloques de
+  8 × 8 píxeles.
+- **Ultra**: genera dos intermedios (x3) y estima movimiento en bloques de
+  8 × 8 píxeles.
+
+Todos usan cuatro muestras SAD por bloque y buscan desplazamientos hasta ±8
+píxeles. Los bloques menores pueden aumentar el coste de GPU; estos perfiles son
+experimentales y no garantizan una imagen de mayor calidad. Ultra intenta
+presentar tres cuadros por cada intervalo entre fuentes, sin limitar el
+multiplicador a la frecuencia informada del monitor. La salida puede contener
+artefactos, en especial con oclusiones, movimiento rápido o cambios de escena.
+La métrica
 **Llamadas Present / s** cuenta llamadas `Present` exitosas; no mide refrescos
 únicos confirmados en el monitor ni demuestra por sí sola la calidad percibida.
 Este prototipo no integra FSR ni DLSS y todavía no es una solución de uso
 general.
-Al maximizar la ventana de salida aparece **Volver**; el botón cierra esa vista
-y retorna al panel de FPSvideo mientras la captura sigue activa.
+El visor conserva la relación de aspecto de la fuente al redimensionarlo o
+moverlo entre monitores; si sobra espacio, centra la imagen sobre bandas negras
+en vez de estirarla o recortarla. **Pantalla completa** abre el visor sin bordes
+en el monitor donde está la ventana. **Volver** cierra el visor y regresa al
+panel sin detener la captura; **Esc** sale de pantalla completa y restaura la
+ventana. Un control compacto en la esquina inferior derecha alterna entre
+pantalla completa y ventana; **Volver** aparece por separado en la esquina
+superior izquierda al maximizar o entrar en pantalla completa.
 
 ## Otras plataformas
 
