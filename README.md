@@ -117,12 +117,10 @@ promedios ni garantía de rendimiento en otros equipos.
 
 Elige uno de los perfiles antes de iniciar la generación:
 
-- **Rendimiento**: genera un intermedio (x2) y estima movimiento en bloques de
-  16 × 16 píxeles.
-- **Equilibrado**: genera un intermedio (x2) y estima movimiento en bloques de
-  8 × 8 píxeles.
-- **Ultra**: genera dos intermedios (x3) y estima movimiento en bloques de
-  4 × 4 píxeles mediante refinamiento jerárquico 16 × 16 → 8 × 8 → 4 × 4.
+- **Rendimiento**: estima movimiento en bloques de 16 × 16 píxeles.
+- **Equilibrado**: estima movimiento en bloques de 8 × 8 píxeles.
+- **Ultra**: estima movimiento mediante refinamiento jerárquico
+  16 × 16 → 8 × 8 → 4 × 4.
 
 Ultra busca un campo de movimiento más detallado y usa una cola GPU acotada para
 conservar los pares pendientes sin acumular latencia ilimitada. En la RX 6800
@@ -130,14 +128,14 @@ XT, las pruebas sintéticas a 720p dieron MAE 0.057/255 en oclusión y 0.445/255
 en corte texturizado con el refinamiento Ultra; son referencias sintéticas, no
 garantías de calidad visual. El pase de movimiento midió 5.34 ms a 1080p y
 11.89 ms a 1440p; el benchmark excluye WGC, las copias de snapshots, generación
-y presentación. Por tanto, Ultra todavía puede reducir la cadencia en equipos
-que no completen el pipeline a tiempo, incluso si su pantalla anuncia 200 Hz.
-Intenta presentar tres cuadros por cada intervalo entre fuentes, sin limitar el
-multiplicador a la frecuencia informada del monitor. La salida puede contener
-artefactos, en especial con oclusiones, movimiento rápido o cambios de escena.
-La métrica **Presentaciones / s** cuenta llamadas `Present` exitosas; no mide
-refrescos únicos confirmados en el monitor ni demuestra por sí sola la calidad
-percibida.
+y presentación. La cadencia de salida ahora se sincroniza con el refresco del
+monitor y el tiempo real entre capturas; el swap chain limita a un frame la
+latencia pendiente. Ultra todavía puede reducir la cadencia en equipos que no
+completen el pipeline a tiempo. La salida puede contener artefactos, en especial
+con oclusiones, movimiento rápido o cambios de escena.
+La tarjeta **FPS DE SALIDA** expresa llamadas `Present` exitosas por segundo;
+no confirma que sean fotogramas únicos mostrados en el monitor ni demuestra
+por sí sola la calidad percibida.
 Este prototipo no integra FSR ni DLSS y todavía no es una solución de uso
 general.
 El visor conserva la relación de aspecto de la fuente al redimensionarlo o

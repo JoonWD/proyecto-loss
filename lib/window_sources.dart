@@ -5,7 +5,6 @@ enum FrameGenerationPreset {
   balanced,
   ultra;
 
-  int get outputMultiplier => this == ultra ? 3 : 2;
   int get motionBlockSize => switch (this) {
     performance => 16,
     balanced => 8,

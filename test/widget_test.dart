@@ -375,18 +375,20 @@ void main() {
       findsOneWidget,
     );
     expect(
-      find.textContaining('no mide los refrescos visibles en pantalla'),
+      find.textContaining(
+        'llamadas Present exitosas, no fotogramas únicos confirmados en pantalla',
+      ),
       findsOneWidget,
     );
     expect(
       find.textContaining(
-        'Perfil Ultra · x3: refinamiento de movimiento de 16×16 a 8×8 y 4×4',
+        'Perfil Ultra: refinamiento de movimiento de 16×16 a 8×8 y 4×4',
       ),
       findsOneWidget,
     );
-    expect(find.text('48 /s'), findsOneWidget);
-    expect(find.text('PRESENTACIONES / S'), findsOneWidget);
-    expect(find.text('FPS DE SALIDA'), findsNothing);
+    expect(find.text('48 FPS'), findsOneWidget);
+    expect(find.text('FPS DE SALIDA'), findsOneWidget);
+    expect(find.text('PRESENTACIONES / S'), findsNothing);
 
     await tester.ensureVisible(find.text('Detener generación'));
     await tester.tap(find.text('Detener generación'));

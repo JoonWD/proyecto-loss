@@ -1396,8 +1396,8 @@ class _WindowSourceCard extends StatelessWidget {
             ),
             const SizedBox(height: 6),
             const Text(
-              'FPSvideo no reduce el multiplicador elegido. Si la pantalla no '
-              'alcanza esa frecuencia, podría no mostrar cada frame generado.',
+              'La cadencia se adapta al refresco del monitor y al tiempo real '
+              'entre fotogramas capturados.',
               style: TextStyle(color: _mutedText, fontSize: 10, height: 1.4),
             ),
           ],
@@ -1490,7 +1490,7 @@ class _WindowSourceCard extends StatelessWidget {
           const SizedBox(height: 10),
           Text(
             captureMetrics?.generationPreviewRunning == true
-                ? 'Perfil ${generationPreset.label} · x${generationPreset.outputMultiplier}: ${generationPreset.motionDescription}. Puede generar artefactos; el contador no mide los refrescos visibles en pantalla.'
+                ? 'Perfil ${generationPreset.label}: ${generationPreset.motionDescription}. Los FPS de salida cuentan llamadas Present exitosas, no fotogramas únicos confirmados en pantalla.'
                 : 'Los datos del monitor corresponden al momento de selección. Los fotogramas capturados se mantienen en GPU; la generación experimental aún no se ha iniciado.',
             style: TextStyle(color: _mutedText, fontSize: 10, height: 1.4),
           ),
@@ -1535,9 +1535,9 @@ class _MetricsRow extends StatelessWidget {
                   : '${_formatFrameRate(frameRate!)} FPS',
             ),
             _MetricCard(
-              label: 'PRESENTACIONES / S',
+              label: 'FPS DE SALIDA',
               value: captureMetrics?.generationPreviewRunning == true
-                  ? '${_formatFrameRate(captureMetrics!.generationFramesPerSecond)} /s'
+                  ? '${_formatFrameRate(captureMetrics!.generationFramesPerSecond)} FPS'
                   : '—',
             ),
             FpsTrendChart(points: captureTrendPoints),
