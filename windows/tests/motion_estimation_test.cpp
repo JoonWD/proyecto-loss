@@ -69,14 +69,15 @@ std::string ReadEmbeddedShader(const std::string& source_path,
   return source.substr(body_start, body_end - body_start);
 }
 
-ComPtr<ID3D11ComputeShader> CompileShader(ID3D11Device* device,
-                                          const std::string& source,
-                                          const char* source_name) {
+ComPtr<ID3DBlob> CompileShaderBytecode(const std::string& source,
+                                       const char* source_name,
+                                       const char* entry_point,
+                                       const char* target_profile) {
   ComPtr<ID3DBlob> bytecode;
   ComPtr<ID3DBlob> diagnostics;
   const HRESULT compile_result = D3DCompile(
-      source.data(), source.size(), source_name, nullptr, nullptr, "main",
-      "cs_5_0",
+      source.data(), source.size(), source_name, nullptr, nullptr, entry_point,
+      target_profile,
       D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
       &bytecode, &diagnostics);
   if (FAILED(compile_result)) {
@@ -88,7 +89,14 @@ ComPtr<ID3D11ComputeShader> CompileShader(ID3D11Device* device,
     throw std::runtime_error(std::string("Shader compilation failed: ") +
                              details);
   }
+  return bytecode;
+}
 
+ComPtr<ID3D11ComputeShader> CompileShader(ID3D11Device* device,
+                                          const std::string& source,
+                                          const char* source_name) {
+  const auto bytecode =
+      CompileShaderBytecode(source, source_name, "main", "cs_5_0");
   ComPtr<ID3D11ComputeShader> shader;
   Check(device->CreateComputeShader(bytecode->GetBufferPointer(),
                                     bytecode->GetBufferSize(), nullptr,
@@ -353,6 +361,191 @@ void RunCase(ID3D11Device* device, ID3D11DeviceContext* context,
   }
 }
 
+struct GenerationParameters {
+  float frame_width;
+  float frame_height;
+  float alpha;
+  float motion_block_size;
+};
+
+std::vector<Pixel> RenderInterpolatedFrame(
+    ID3D11Device* device, ID3D11DeviceContext* context,
+    ID3D11VertexShader* vertex_shader, ID3D11PixelShader* pixel_shader,
+    const std::vector<Pixel>& previous, const std::vector<Pixel>& current,
+    const std::vector<MotionSample>& motion, unsigned int width,
+    unsigned int height, unsigned int block_size) {
+  const unsigned int field_width = (width + block_size - 1) / block_size;
+  const unsigned int field_height = (height + block_size - 1) / block_size;
+  const auto previous_texture =
+      CreateFrameTexture(device, width, height, previous);
+  const auto current_texture =
+      CreateFrameTexture(device, width, height, current);
+  ComPtr<ID3D11ShaderResourceView> previous_view;
+  ComPtr<ID3D11ShaderResourceView> current_view;
+  Check(device->CreateShaderResourceView(previous_texture.Get(), nullptr,
+                                         &previous_view),
+        "Create generation previous-frame view");
+  Check(device->CreateShaderResourceView(current_texture.Get(), nullptr,
+                                         &current_view),
+        "Create generation current-frame view");
+
+  D3D11_TEXTURE2D_DESC motion_description{};
+  motion_description.Width = field_width;
+  motion_description.Height = field_height;
+  motion_description.MipLevels = 1;
+  motion_description.ArraySize = 1;
+  motion_description.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+  motion_description.SampleDesc.Count = 1;
+  motion_description.Usage = D3D11_USAGE_DEFAULT;
+  motion_description.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+  D3D11_SUBRESOURCE_DATA motion_data{};
+  motion_data.pSysMem = motion.data();
+  motion_data.SysMemPitch = field_width * sizeof(MotionSample);
+  ComPtr<ID3D11Texture2D> motion_texture;
+  Check(device->CreateTexture2D(&motion_description, &motion_data,
+                                &motion_texture),
+        "Create generation motion texture");
+  ComPtr<ID3D11ShaderResourceView> motion_view;
+  Check(device->CreateShaderResourceView(motion_texture.Get(), nullptr,
+                                         &motion_view),
+        "Create generation motion view");
+
+  D3D11_TEXTURE2D_DESC output_description{};
+  output_description.Width = width;
+  output_description.Height = height;
+  output_description.MipLevels = 1;
+  output_description.ArraySize = 1;
+  output_description.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+  output_description.SampleDesc.Count = 1;
+  output_description.Usage = D3D11_USAGE_DEFAULT;
+  output_description.BindFlags = D3D11_BIND_RENDER_TARGET;
+  ComPtr<ID3D11Texture2D> output_texture;
+  Check(device->CreateTexture2D(&output_description, nullptr, &output_texture),
+        "Create generation output texture");
+  ComPtr<ID3D11RenderTargetView> output_view;
+  Check(device->CreateRenderTargetView(output_texture.Get(), nullptr,
+                                       &output_view),
+        "Create generation output view");
+
+  D3D11_TEXTURE2D_DESC staging_description = output_description;
+  staging_description.Usage = D3D11_USAGE_STAGING;
+  staging_description.BindFlags = 0;
+  staging_description.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+  ComPtr<ID3D11Texture2D> staging_texture;
+  Check(device->CreateTexture2D(&staging_description, nullptr,
+                                &staging_texture),
+        "Create generation staging texture");
+
+  D3D11_SAMPLER_DESC sampler_description{};
+  sampler_description.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+  sampler_description.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+  sampler_description.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+  sampler_description.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+  sampler_description.MaxLOD = D3D11_FLOAT32_MAX;
+  ComPtr<ID3D11SamplerState> sampler;
+  Check(device->CreateSamplerState(&sampler_description, &sampler),
+        "Create generation sampler");
+
+  const GenerationParameters parameters{
+      static_cast<float>(width), static_cast<float>(height), 0.5f,
+      static_cast<float>(block_size)};
+  D3D11_BUFFER_DESC parameters_description{};
+  parameters_description.ByteWidth = sizeof(parameters);
+  parameters_description.Usage = D3D11_USAGE_DEFAULT;
+  parameters_description.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+  D3D11_SUBRESOURCE_DATA parameters_data{};
+  parameters_data.pSysMem = &parameters;
+  ComPtr<ID3D11Buffer> parameters_buffer;
+  Check(device->CreateBuffer(&parameters_description, &parameters_data,
+                             &parameters_buffer),
+        "Create generation parameters");
+
+  context->ClearState();
+  const D3D11_VIEWPORT viewport{
+      0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height),
+      0.0f, 1.0f};
+  context->RSSetViewports(1, &viewport);
+  context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+  context->VSSetShader(vertex_shader, nullptr, 0);
+  context->PSSetShader(pixel_shader, nullptr, 0);
+  ID3D11Buffer* parameter_buffers[] = {parameters_buffer.Get()};
+  context->PSSetConstantBuffers(0, 1, parameter_buffers);
+  ID3D11ShaderResourceView* input_views[] = {
+      previous_view.Get(), current_view.Get(), motion_view.Get()};
+  context->PSSetShaderResources(0, 3, input_views);
+  ID3D11SamplerState* samplers[] = {sampler.Get()};
+  context->PSSetSamplers(0, 1, samplers);
+  ID3D11RenderTargetView* output_views[] = {output_view.Get()};
+  context->OMSetRenderTargets(1, output_views, nullptr);
+  context->Draw(3, 0);
+
+  ID3D11RenderTargetView* null_output_views[] = {nullptr};
+  context->OMSetRenderTargets(1, null_output_views, nullptr);
+  ID3D11ShaderResourceView* null_input_views[] = {nullptr, nullptr, nullptr};
+  context->PSSetShaderResources(0, 3, null_input_views);
+  context->CopyResource(staging_texture.Get(), output_texture.Get());
+  context->Flush();
+
+  D3D11_MAPPED_SUBRESOURCE mapped{};
+  Check(context->Map(staging_texture.Get(), 0, D3D11_MAP_READ, 0, &mapped),
+        "Read generation output");
+  std::vector<Pixel> result(static_cast<size_t>(width) * height);
+  const auto* mapped_bytes = static_cast<const std::uint8_t*>(mapped.pData);
+  for (unsigned int y = 0; y < height; ++y) {
+    const auto* row = reinterpret_cast<const Pixel*>(
+        mapped_bytes + static_cast<size_t>(y) * mapped.RowPitch);
+    std::copy_n(row, width, result.begin() + static_cast<size_t>(y) * width);
+  }
+  context->Unmap(staging_texture.Get(), 0);
+  context->ClearState();
+  return result;
+}
+
+void RunGenerationQualityCase(ID3D11Device* device,
+                              ID3D11DeviceContext* context,
+                              ID3D11ComputeShader* motion_shader,
+                              ID3D11VertexShader* vertex_shader,
+                              ID3D11PixelShader* pixel_shader,
+                              unsigned int width, unsigned int height,
+                              unsigned int block_size) {
+  constexpr int source_displacement = 2;
+  const auto previous = MakePattern(width, height);
+  const auto current =
+      Translate(previous, width, height, source_displacement, 0);
+  const auto reference =
+      Translate(previous, width, height, source_displacement / 2, 0);
+  const auto motion = RunEstimator(device, context, motion_shader, width,
+                                   height, previous, current, block_size);
+  const auto generated = RenderInterpolatedFrame(
+      device, context, vertex_shader, pixel_shader, previous, current, motion,
+      width, height, block_size);
+
+  const unsigned int margin = block_size * 2;
+  double absolute_error = 0.0;
+  size_t compared_channels = 0;
+  for (unsigned int y = margin; y < height - margin; ++y) {
+    for (unsigned int x = margin; x < width - margin; ++x) {
+      const size_t index = static_cast<size_t>(y) * width + x;
+      absolute_error += std::abs(static_cast<int>(generated[index].r) -
+                                 static_cast<int>(reference[index].r));
+      absolute_error += std::abs(static_cast<int>(generated[index].g) -
+                                 static_cast<int>(reference[index].g));
+      absolute_error += std::abs(static_cast<int>(generated[index].b) -
+                                 static_cast<int>(reference[index].b));
+      compared_channels += 3;
+    }
+  }
+
+  const double mean_absolute_error = absolute_error / compared_channels;
+  std::cout << "Ground-truth translation " << width << "x" << height
+            << " block " << block_size << "x" << block_size << ": MAE "
+            << mean_absolute_error << " / 255\n";
+  if (!std::isfinite(mean_absolute_error) || mean_absolute_error > 1.0) {
+    throw std::runtime_error(
+        "Generated midpoint exceeds the translation ground-truth error limit.");
+  }
+}
+
 template <typename T>
 T ReadQueryData(ID3D11DeviceContext* context, ID3D11Query* query,
                 const char* operation) {
@@ -553,10 +746,11 @@ void RunPipelineBenchmarkCase(ID3D11Device* device,
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc < 2 || argc > 3 ||
-      (argc == 3 && std::string(argv[2]) != "--benchmark")) {
+  const bool run_benchmark = argc == 3 && std::string(argv[2]) == "--benchmark";
+  const bool run_quality = argc == 3 && std::string(argv[2]) == "--quality";
+  if (argc < 2 || argc > 3 || (argc == 3 && !run_benchmark && !run_quality)) {
     std::cerr << "Usage: motion_estimation_test "
-                 "<path-to-window_capture_session.cpp> [--benchmark]\n";
+                 "<path-to-window_capture_session.cpp> [--benchmark|--quality]\n";
     return 2;
   }
 
@@ -565,6 +759,9 @@ int main(int argc, char** argv) {
         ReadEmbeddedShader(argv[1], "kTemporalDifferenceShader");
     const auto motion_source =
         ReadEmbeddedShader(argv[1], "kMotionEstimationShader");
+    const auto generation_source =
+        run_quality ? ReadEmbeddedShader(argv[1], "kGenerationPreviewShader")
+                    : std::string();
 
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
@@ -608,7 +805,37 @@ int main(int argc, char** argv) {
             false, 8);
 
     std::cout << "Motion shader passed fourteen hardware-GPU cases.\n";
-    if (argc == 3) {
+    if (run_quality) {
+      const auto vertex_bytecode = CompileShaderBytecode(
+          generation_source, "generation_preview.hlsl", "VertexMain",
+          "vs_5_0");
+      const auto pixel_bytecode = CompileShaderBytecode(
+          generation_source, "generation_preview.hlsl", "PixelMain",
+          "ps_5_0");
+      ComPtr<ID3D11VertexShader> vertex_shader;
+      ComPtr<ID3D11PixelShader> pixel_shader;
+      Check(device->CreateVertexShader(
+                vertex_bytecode->GetBufferPointer(),
+                vertex_bytecode->GetBufferSize(), nullptr, &vertex_shader),
+            "Create generation vertex shader");
+      Check(device->CreatePixelShader(
+                pixel_bytecode->GetBufferPointer(),
+                pixel_bytecode->GetBufferSize(), nullptr, &pixel_shader),
+            "Create generation pixel shader");
+      RunGenerationQualityCase(device.Get(), context.Get(), motion_shader.Get(),
+                               vertex_shader.Get(), pixel_shader.Get(), 1280,
+                               720, 16);
+      RunGenerationQualityCase(device.Get(), context.Get(), motion_shader.Get(),
+                               vertex_shader.Get(), pixel_shader.Get(), 1280,
+                               720, 8);
+      RunGenerationQualityCase(device.Get(), context.Get(), motion_shader.Get(),
+                               vertex_shader.Get(), pixel_shader.Get(), 1920,
+                               1080, 16);
+      RunGenerationQualityCase(device.Get(), context.Get(), motion_shader.Get(),
+                               vertex_shader.Get(), pixel_shader.Get(), 1920,
+                               1080, 8);
+    }
+    if (run_benchmark) {
       RunPipelineBenchmarkCase(device.Get(), context.Get(),
                                difference_shader.Get(), motion_shader.Get(),
                                1280, 720, 16);

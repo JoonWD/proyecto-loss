@@ -67,12 +67,18 @@ Para ejecutar las pruebas del shader de movimiento en una GPU D3D11:
 cmake -S windows\tests -B build\native-motion-tests -G "Visual Studio 17 2022" -A x64
 cmake --build build\native-motion-tests --config Release
 .\build\native-motion-tests\Release\motion_estimation_test.exe windows\runner\window_capture_session.cpp
+.\build\native-motion-tests\Release\motion_estimation_test.exe windows\runner\window_capture_session.cpp --quality
 ```
 
 La prueba copia su campo de salida a CPU únicamente para verificar los
-resultados. `--benchmark` mide por separado una copia D3D11 y ambos shaders
-sobre texturas sintéticas; no incluye la captura WGC ni el coste de presentar
-una salida. Añade ese argumento al ejecutar el programa.
+resultados. `--quality` ejecuta también el shader de generación usado por la
+aplicación y compara el intermedio de una traslación conocida con su cuadro
+medio de referencia. Informa el error absoluto medio (MAE) a 720p y 1080p con
+ambos tamaños de bloque; excluye los bordes, donde la traslación descubre píxeles
+sin correspondencia. Es una prueba controlada, no una evaluación de oclusiones,
+cortes de escena ni video real. `--benchmark` mide por separado una copia D3D11 y
+ambos shaders sobre texturas sintéticas; no incluye la captura WGC ni el coste de
+presentar una salida. Añade el argumento deseado al ejecutar el programa.
 
 Durante una captura real, la aplicación también muestra la última medición de
 GPU de `CopyResource` y de los pases de diferencia y movimiento. Usa marcas de
