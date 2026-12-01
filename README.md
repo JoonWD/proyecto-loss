@@ -132,7 +132,10 @@ y presentación. La cadencia de salida ahora se sincroniza con el refresco del
 monitor y el tiempo real entre capturas; el swap chain limita a un frame la
 latencia pendiente. Ultra todavía puede reducir la cadencia en equipos que no
 completen el pipeline a tiempo. La salida puede contener artefactos, en especial
-con oclusiones, movimiento rápido o cambios de escena.
+con oclusiones, movimiento rápido o cambios de escena. Para reducir el
+ghosting, el shader compara las muestras compensadas y, ante desacuerdos fuertes,
+prefiere el frame fuente temporalmente más cercano en lugar de mezclar ambos;
+esto puede reducir la interpolación local y aún requiere validación visual real.
 La tarjeta **FPS DE SALIDA** expresa llamadas `Present` exitosas por segundo;
 no confirma que sean fotogramas únicos mostrados en el monitor ni demuestra
 por sí sola la calidad percibida. Durante la generación, la interfaz también

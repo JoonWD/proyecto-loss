@@ -270,18 +270,25 @@ float4 PixelMain(VertexOutput input) : SV_TARGET {
       LinearClamp, uv - Alpha * displacement, 0.0);
   const float4 current = CurrentFrame.SampleLevel(
       LinearClamp, uv + (1.0 - Alpha) * displacement, 0.0);
+  const float4 source_previous =
+      PreviousFrame.SampleLevel(LinearClamp, uv, 0.0);
+  const float4 source_current =
+      CurrentFrame.SampleLevel(LinearClamp, uv, 0.0);
+  const float4 nearest_source =
+      Alpha < 0.5 ? source_previous : source_current;
   if ((motion.z < 0.25 && motion.w > 0.15) || coherent_neighbors < 2.0) {
-    return Alpha < 0.5
-               ? PreviousFrame.SampleLevel(LinearClamp, uv, 0.0)
-               : CurrentFrame.SampleLevel(LinearClamp, uv, 0.0);
+    return nearest_source;
   }
-  const float4 blended = lerp(
-      PreviousFrame.SampleLevel(LinearClamp, uv, 0.0),
-      CurrentFrame.SampleLevel(LinearClamp, uv, 0.0), Alpha);
+  const float photometric_disagreement =
+      dot(abs(previous.rgb - current.rgb), float3(0.299, 0.587, 0.114));
+  const float occlusion_weight =
+      smoothstep(0.08, 0.24, photometric_disagreement);
+  const float4 blended = lerp(source_previous, source_current, Alpha);
   const float confidence = smoothstep(0.05, 0.25, motion.z);
   const float error_weight = 1.0 - smoothstep(0.15, 0.35, motion.w);
-  return lerp(blended, lerp(previous, current, Alpha),
-              confidence * error_weight);
+  const float4 motion_interpolated = lerp(
+      blended, lerp(previous, current, Alpha), confidence * error_weight);
+  return lerp(motion_interpolated, nearest_source, occlusion_weight);
 }
 )";
 
