@@ -702,6 +702,7 @@ class GenerationPreviewWindow final : public Win32Window {
 struct GenerationPreview {
   std::unique_ptr<GenerationPreviewWindow> window;
   Microsoft::WRL::ComPtr<IDXGISwapChain1> swap_chain;
+  HANDLE frame_latency_waitable_object = nullptr;
   Microsoft::WRL::ComPtr<ID3D11RenderTargetView> render_target;
   Microsoft::WRL::ComPtr<ID3D11Texture2D> previous_frame;
   Microsoft::WRL::ComPtr<ID3D11Texture2D> current_frame;
@@ -835,6 +836,10 @@ HRESULT CreateGenerationFrameSnapshots(
 
 void ReleaseGenerationResources(GenerationPreview& preview) {
   preview.running = false;
+  if (preview.frame_latency_waitable_object) {
+    CloseHandle(preview.frame_latency_waitable_object);
+    preview.frame_latency_waitable_object = nullptr;
+  }
   preview.swap_chain.Reset();
   preview.render_target.Reset();
   preview.previous_frame.Reset();
@@ -876,7 +881,7 @@ bool CreateGenerationPreview(ID3D11Device* device, int frame_width,
   preview.window = std::make_unique<GenerationPreviewWindow>(
       std::move(on_back));
   if (!preview.window->Create(
-          L"FPSvideo - Generación experimental",
+          L"FPSvideo - Generaci\u00F3n experimental",
           Win32Window::Point(100, 100),
           Win32Window::Size(static_cast<unsigned int>(frame_width),
                             static_cast<unsigned int>(frame_height)))) {
@@ -935,6 +940,13 @@ bool CreateGenerationPreview(ID3D11Device* device, int frame_width,
   }
   if (SUCCEEDED(result)) {
     result = swap_chain2->SetMaximumFrameLatency(1);
+  }
+  if (SUCCEEDED(result)) {
+    preview.frame_latency_waitable_object =
+        swap_chain2->GetFrameLatencyWaitableObject();
+    if (!preview.frame_latency_waitable_object) {
+      result = DXGI_ERROR_INVALID_CALL;
+    }
   }
   if (SUCCEEDED(result)) {
     result = factory->MakeWindowAssociation(
@@ -2028,22 +2040,43 @@ void WindowCaptureSession::RunGenerationPreviewWorker() {
       continue;
     }
 
+    if (state->pending_generation_frames.empty() &&
+        (!active_pair_ready || endpoint_presented)) {
+      continue;
+    }
+
+    const HANDLE frame_latency_waitable_object =
+        preview.frame_latency_waitable_object;
+    lock.unlock();
+    const DWORD wait_result = WaitForSingleObjectEx(
+        frame_latency_waitable_object, 100, FALSE);
+    const DWORD wait_error =
+        wait_result == WAIT_FAILED ? GetLastError() : ERROR_SUCCESS;
+    lock.lock();
+    if (state->generation_thread_stop || !preview.running) {
+      break;
+    }
+    if (wait_result == WAIT_TIMEOUT) {
+      continue;
+    }
+    if (wait_result != WAIT_OBJECT_0) {
+      preview.running = false;
+      state->generation_thread_stop = true;
+      preview.error = wait_result == WAIT_FAILED
+                          ? "Falló la sincronización de salida con DXGI (" +
+                                std::to_string(wait_error) + ")."
+                          : "La espera de salida de DXGI terminó inesperadamente.";
+      break;
+    }
+
     const auto next_display_time =
         std::chrono::steady_clock::now() + GetRefreshInterval(preview);
-    bool has_new_snapshot = false;
+    const bool has_new_snapshot =
+        !state->pending_generation_frames.empty();
     size_t snapshot_index = 0;
     while (!state->pending_generation_frames.empty()) {
-      const size_t queued_snapshot =
-          state->pending_generation_frames.front();
-      const auto& queued_frame =
-          state->generation_snapshots[queued_snapshot];
-      if (active_pair_ready &&
-          queued_frame.current_frame_received_at > next_display_time) {
-        break;
-      }
-      snapshot_index = queued_snapshot;
+      snapshot_index = state->pending_generation_frames.front();
       state->pending_generation_frames.pop_front();
-      has_new_snapshot = true;
     }
     if (has_new_snapshot) {
       const auto& snapshot = state->generation_snapshots[snapshot_index];
