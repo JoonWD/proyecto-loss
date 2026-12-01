@@ -358,16 +358,18 @@ void main() {
 
     expect(find.text('Detener generación'), findsOneWidget);
     expect(
-      find.text('Intermedios generados: 36 · frames presentados: 72'),
+      find.text('Intermedios generados: 36 · llamadas Present exitosas: 72'),
       findsOneWidget,
     );
     expect(
       find.textContaining(
-        'FPS de salida cuenta llamadas Present exitosas',
+        'Las llamadas Present por segundo no confirman refrescos únicos',
       ),
       findsOneWidget,
     );
-    expect(find.text('48 FPS'), findsOneWidget);
+    expect(find.text('48 /s'), findsOneWidget);
+    expect(find.text('LLAMADAS PRESENT / S'), findsOneWidget);
+    expect(find.text('FPS DE SALIDA'), findsNothing);
 
     await tester.tap(find.text('Detener generación'));
     await tester.pumpAndSettle();

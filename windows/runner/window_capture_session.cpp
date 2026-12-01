@@ -19,10 +19,13 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <condition_variable>
 #include <deque>
 #include <functional>
 #include <mutex>
 #include <string>
+#include <system_error>
+#include <thread>
 
 namespace {
 
@@ -288,6 +291,12 @@ struct GenerationPreview {
   std::unique_ptr<GenerationPreviewWindow> window;
   Microsoft::WRL::ComPtr<IDXGISwapChain1> swap_chain;
   Microsoft::WRL::ComPtr<ID3D11RenderTargetView> render_target;
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> previous_frame;
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> current_frame;
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> motion_field;
+  Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> previous_frame_view;
+  Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> current_frame_view;
+  Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> motion_field_view;
   Microsoft::WRL::ComPtr<ID3D11VertexShader> vertex_shader;
   Microsoft::WRL::ComPtr<ID3D11PixelShader> pixel_shader;
   Microsoft::WRL::ComPtr<ID3D11Buffer> parameters;
@@ -314,6 +323,12 @@ void ReleaseGenerationResources(GenerationPreview& preview) {
   preview.running = false;
   preview.swap_chain.Reset();
   preview.render_target.Reset();
+  preview.previous_frame.Reset();
+  preview.current_frame.Reset();
+  preview.motion_field.Reset();
+  preview.previous_frame_view.Reset();
+  preview.current_frame_view.Reset();
+  preview.motion_field_view.Reset();
   preview.vertex_shader.Reset();
   preview.pixel_shader.Reset();
   preview.parameters.Reset();
@@ -329,7 +344,8 @@ void ReleaseGenerationPreview(GenerationPreview& preview) {
 }
 
 bool CreateGenerationPreview(ID3D11Device* device, int frame_width,
-                             int frame_height, GenerationPreview& preview,
+                             int frame_height, DXGI_FORMAT frame_format,
+                             GenerationPreview& preview,
                              std::string* error,
                              std::function<void()> on_back) {
   ReleaseGenerationPreview(preview);
@@ -406,6 +422,52 @@ bool CreateGenerationPreview(ID3D11Device* device, int frame_width,
         back_buffer.Get(), nullptr, &preview.render_target);
   }
 
+  D3D11_TEXTURE2D_DESC frame_description{};
+  frame_description.Width = static_cast<UINT>(frame_width);
+  frame_description.Height = static_cast<UINT>(frame_height);
+  frame_description.MipLevels = 1;
+  frame_description.ArraySize = 1;
+  frame_description.Format = frame_format;
+  frame_description.SampleDesc.Count = 1;
+  frame_description.Usage = D3D11_USAGE_DEFAULT;
+  frame_description.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+  if (SUCCEEDED(result)) {
+    result = device->CreateTexture2D(&frame_description, nullptr,
+                                     &preview.previous_frame);
+  }
+  if (SUCCEEDED(result)) {
+    result = device->CreateTexture2D(&frame_description, nullptr,
+                                     &preview.current_frame);
+  }
+  if (SUCCEEDED(result)) {
+    result = device->CreateShaderResourceView(
+        preview.previous_frame.Get(), nullptr, &preview.previous_frame_view);
+  }
+  if (SUCCEEDED(result)) {
+    result = device->CreateShaderResourceView(
+        preview.current_frame.Get(), nullptr, &preview.current_frame_view);
+  }
+
+  D3D11_TEXTURE2D_DESC motion_description{};
+  motion_description.Width =
+      (static_cast<UINT>(frame_width) + 15) / 16;
+  motion_description.Height =
+      (static_cast<UINT>(frame_height) + 15) / 16;
+  motion_description.MipLevels = 1;
+  motion_description.ArraySize = 1;
+  motion_description.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+  motion_description.SampleDesc.Count = 1;
+  motion_description.Usage = D3D11_USAGE_DEFAULT;
+  motion_description.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+  if (SUCCEEDED(result)) {
+    result = device->CreateTexture2D(&motion_description, nullptr,
+                                     &preview.motion_field);
+  }
+  if (SUCCEEDED(result)) {
+    result = device->CreateShaderResourceView(
+        preview.motion_field.Get(), nullptr, &preview.motion_field_view);
+  }
+
   Microsoft::WRL::ComPtr<ID3DBlob> vertex_bytecode;
   if (SUCCEEDED(result)) {
     result = D3DCompile(
@@ -466,12 +528,12 @@ bool CreateGenerationPreview(ID3D11Device* device, int frame_width,
   return true;
 }
 
-HRESULT PresentGenerationFrame(ID3D11DeviceContext* context,
-                               GenerationPreview& preview,
-                               ID3D11ShaderResourceView* previous_frame,
-                               ID3D11ShaderResourceView* current_frame,
-                               ID3D11ShaderResourceView* motion_field,
-                               int frame_width, int frame_height, float alpha) {
+void RenderGenerationFrame(ID3D11DeviceContext* context,
+                           GenerationPreview& preview,
+                           ID3D11ShaderResourceView* previous_frame,
+                           ID3D11ShaderResourceView* current_frame,
+                           ID3D11ShaderResourceView* motion_field,
+                           int frame_width, int frame_height, float alpha) {
   const GenerationParameters parameters{
       static_cast<float>(frame_width), static_cast<float>(frame_height), alpha,
       0.0f};
@@ -505,26 +567,29 @@ HRESULT PresentGenerationFrame(ID3D11DeviceContext* context,
   ID3D11ShaderResourceView* null_inputs[] = {nullptr, nullptr, nullptr};
   context->PSSetShaderResources(0, 3, null_inputs);
   context->OMSetRenderTargets(0, nullptr, nullptr);
-  const HRESULT result = preview.swap_chain->Present(1, 0);
-  if (SUCCEEDED(result)) {
-    ++preview.presented_frames;
-    const auto presented_at = std::chrono::steady_clock::now();
-    preview.present_times.push_back(presented_at);
-    while (!preview.present_times.empty() &&
-           presented_at - preview.present_times.front() > kFrameRateWindow) {
-      preview.present_times.pop_front();
-    }
-    if (preview.present_times.size() > 1) {
-      const auto duration = std::chrono::duration<double>(
-          preview.present_times.back() - preview.present_times.front());
-      if (duration.count() > 0) {
-        preview.frames_per_second =
-            static_cast<double>(preview.present_times.size() - 1) /
-            duration.count();
-      }
-    }
+}
+
+HRESULT PresentGenerationFrame(IDXGISwapChain1* swap_chain) {
+  return swap_chain->Present(1, 0);
+}
+
+void RecordPresentedFrame(GenerationPreview& preview) {
+  ++preview.presented_frames;
+  const auto presented_at = std::chrono::steady_clock::now();
+  preview.present_times.push_back(presented_at);
+  while (!preview.present_times.empty() &&
+         presented_at - preview.present_times.front() > kFrameRateWindow) {
+    preview.present_times.pop_front();
   }
-  return result;
+  if (preview.present_times.size() > 1) {
+    const auto duration = std::chrono::duration<double>(
+        preview.present_times.back() - preview.present_times.front());
+    preview.frames_per_second =
+        duration.count() > 0
+            ? static_cast<double>(preview.present_times.size() - 1) /
+                  duration.count()
+            : 0;
+  }
 }
 
 bool CreateGpuTimingQueries(ID3D11Device* device, GpuTimingQueries& queries) {
@@ -695,6 +760,10 @@ struct WindowCaptureSession::State {
   };
 
   mutable std::mutex mutex;
+  std::condition_variable generation_condition;
+  std::thread generation_thread;
+  bool generation_thread_stop = false;
+  unsigned long long generation_frame_version = 0;
   bool running = false;
   bool window_closed = false;
   unsigned long long frames_captured = 0;
@@ -894,6 +963,11 @@ WindowCaptureSession::WindowCaptureSession(HWND window)
                     static_cast<int>(processing_description.Height) ||
                 state->gpu_resource_format != processing_description.Format;
             if (resource_size_changed) {
+              if (state->generation_preview.running) {
+                state->generation_preview.running = false;
+                state->generation_thread_stop = true;
+                state->generation_condition.notify_all();
+              }
               state->gpu_resource_setup_attempted = true;
               state->gpu_resource_width =
                   static_cast<int>(processing_description.Width);
@@ -1125,39 +1199,8 @@ WindowCaptureSession::WindowCaptureSession(HWND window)
               }
               if (state->generation_preview.running &&
                   difference_dispatched && motion_dispatched) {
-                const auto preview_started_at =
-                    std::chrono::steady_clock::now();
-                ID3D11ShaderResourceView* previous_frame =
-                    state->gpu_frame_views[1 - write_index].Get();
-                ID3D11ShaderResourceView* current_frame =
-                    state->gpu_frame_views[write_index].Get();
-                const HRESULT previous_result = PresentGenerationFrame(
-                    state->context.Get(), state->generation_preview,
-                    previous_frame, current_frame,
-                    state->motion_field_view.Get(),
-                    static_cast<int>(processing_description.Width),
-                    static_cast<int>(processing_description.Height), 0.0f);
-                HRESULT generated_result = previous_result;
-                if (SUCCEEDED(previous_result)) {
-                  generated_result = PresentGenerationFrame(
-                      state->context.Get(), state->generation_preview,
-                      previous_frame, current_frame,
-                      state->motion_field_view.Get(),
-                      static_cast<int>(processing_description.Width),
-                      static_cast<int>(processing_description.Height), 0.5f);
-                }
-                if (SUCCEEDED(generated_result)) {
-                  ++state->generation_preview.generated_frames;
-                } else {
-                  state->generation_preview.running = false;
-                  state->generation_preview.error =
-                      "La ventana de generación dejó de presentar frames.";
-                }
-                state->generation_preview.cpu_ms =
-                    std::chrono::duration<double, std::milli>(
-                        std::chrono::steady_clock::now() -
-                        preview_started_at)
-                        .count();
+                ++state->generation_frame_version;
+                state->generation_condition.notify_one();
               }
               if (measure_gpu_work && difference_dispatched &&
                   motion_dispatched) {
@@ -1183,6 +1226,9 @@ WindowCaptureSession::WindowCaptureSession(HWND window)
     std::lock_guard<std::mutex> lock(state->mutex);
     state->running = false;
     state->window_closed = true;
+    state->generation_preview.running = false;
+    state->generation_thread_stop = true;
+    state->generation_condition.notify_all();
   });
 
   {
@@ -1202,7 +1248,103 @@ WindowCaptureSession::WindowCaptureSession(HWND window)
 
 WindowCaptureSession::~WindowCaptureSession() { Stop(); }
 
+void WindowCaptureSession::RunGenerationPreviewWorker() {
+  const auto state = state_;
+  std::unique_lock<std::mutex> lock(state->mutex);
+  unsigned long long processed_version = 0;
+
+  while (true) {
+    state->generation_condition.wait(lock, [&] {
+      return state->generation_thread_stop ||
+             (state->generation_preview.running &&
+              state->generation_frame_version > processed_version);
+    });
+    if (state->generation_thread_stop ||
+        !state->generation_preview.running) {
+      break;
+    }
+
+    processed_version = state->generation_frame_version;
+    const size_t current_index = 1 - state->next_gpu_texture_index;
+    const size_t previous_index = state->next_gpu_texture_index;
+    auto& preview = state->generation_preview;
+    const auto copy_and_render_started = std::chrono::steady_clock::now();
+    state->context->CopyResource(
+        preview.previous_frame.Get(),
+        state->gpu_frame_textures[previous_index].Get());
+    state->context->CopyResource(
+        preview.current_frame.Get(),
+        state->gpu_frame_textures[current_index].Get());
+    state->context->CopyResource(preview.motion_field.Get(),
+                                 state->motion_field_texture.Get());
+    RenderGenerationFrame(
+        state->context.Get(), preview, preview.previous_frame_view.Get(),
+        preview.current_frame_view.Get(), preview.motion_field_view.Get(),
+        state->gpu_resource_width, state->gpu_resource_height, 0.0f);
+    const double first_render_cpu_ms =
+        std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - copy_and_render_started)
+            .count();
+    Microsoft::WRL::ComPtr<IDXGISwapChain1> swap_chain = preview.swap_chain;
+
+    lock.unlock();
+    HRESULT present_result = PresentGenerationFrame(swap_chain.Get());
+    lock.lock();
+    if (FAILED(present_result)) {
+      preview.running = false;
+      state->generation_thread_stop = true;
+      preview.error = "La ventana de generación dejó de presentar frames.";
+      break;
+    }
+    RecordPresentedFrame(preview);
+    if (state->generation_thread_stop || !preview.running) {
+      break;
+    }
+
+    const auto intermediate_render_started = std::chrono::steady_clock::now();
+    RenderGenerationFrame(
+        state->context.Get(), preview, preview.previous_frame_view.Get(),
+        preview.current_frame_view.Get(), preview.motion_field_view.Get(),
+        state->gpu_resource_width, state->gpu_resource_height, 0.5f);
+    const double intermediate_render_cpu_ms =
+        std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - intermediate_render_started)
+            .count();
+
+    lock.unlock();
+    present_result = PresentGenerationFrame(swap_chain.Get());
+    lock.lock();
+    if (FAILED(present_result)) {
+      preview.running = false;
+      state->generation_thread_stop = true;
+      preview.error = "La ventana de generación dejó de presentar frames.";
+      break;
+    }
+
+    RecordPresentedFrame(preview);
+    ++preview.generated_frames;
+    preview.cpu_ms = first_render_cpu_ms + intermediate_render_cpu_ms;
+  }
+}
+
+void WindowCaptureSession::StopGenerationPreviewWorker() {
+  std::thread generation_thread;
+  {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    state_->generation_thread_stop = true;
+    state_->generation_preview.running = false;
+    state_->generation_condition.notify_all();
+    if (state_->generation_thread.joinable()) {
+      generation_thread = std::move(state_->generation_thread);
+    }
+  }
+  if (generation_thread.joinable()) {
+    generation_thread.join();
+  }
+}
+
 void WindowCaptureSession::Stop() {
+  StopGenerationPreviewWorker();
   if (!capture_session_) {
     return;
   }
@@ -1241,6 +1383,7 @@ void WindowCaptureSession::Stop() {
 }
 
 bool WindowCaptureSession::StartGenerationPreview(std::string* error) {
+  StopGenerationPreviewWorker();
   std::lock_guard<std::mutex> lock(state_->mutex);
   if (!state_->running) {
     *error = "Inicia la captura antes de abrir la prueba de generación.";
@@ -1257,18 +1400,36 @@ bool WindowCaptureSession::StartGenerationPreview(std::string* error) {
     return false;
   }
 
+  state_->generation_thread_stop = false;
+  state_->generation_frame_version = 0;
   const auto state = state_;
-  return CreateGenerationPreview(
+  if (!CreateGenerationPreview(
       state->d3d_device.Get(), state->gpu_resource_width,
-      state->gpu_resource_height, state->generation_preview, error, [state] {
+      state->gpu_resource_height, state->gpu_resource_format,
+      state->generation_preview, error, [state] {
         std::lock_guard<std::mutex> lock(state->mutex);
-        ReleaseGenerationResources(state->generation_preview);
-      });
+        state->generation_preview.running = false;
+        state->generation_thread_stop = true;
+        state->generation_condition.notify_all();
+      })) {
+    return false;
+  }
+  try {
+    state_->generation_thread =
+        std::thread([this] { RunGenerationPreviewWorker(); });
+  } catch (const std::system_error&) {
+    *error = "No se pudo iniciar el hilo de presentación de generación.";
+    ReleaseGenerationPreview(state_->generation_preview);
+    return false;
+  }
+  return true;
 }
 
 void WindowCaptureSession::StopGenerationPreview() {
+  StopGenerationPreviewWorker();
   std::lock_guard<std::mutex> lock(state_->mutex);
   ReleaseGenerationPreview(state_->generation_preview);
+  state_->generation_thread_stop = false;
 }
 
 WindowCaptureMetrics WindowCaptureSession::GetMetrics() const {

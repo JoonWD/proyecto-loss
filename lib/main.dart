@@ -1303,13 +1303,13 @@ class _WindowSourceCard extends StatelessWidget {
               const SizedBox(height: 6),
               Text(
                 'Intermedios generados: '
-                '${captureMetrics!.generatedFrames} · frames presentados: '
+                '${captureMetrics!.generatedFrames} · llamadas Present exitosas: '
                 '${captureMetrics!.presentedFrames}',
                 style: const TextStyle(color: _mutedText, fontSize: 10),
               ),
               const SizedBox(height: 6),
               Text(
-                'CPU de salida (última muestra): '
+                'CPU de preparación de salida (última muestra): '
                 '${captureMetrics!.generationCpuMs.toStringAsFixed(2)} ms',
                 style: const TextStyle(color: _mutedText, fontSize: 10),
               ),
@@ -1435,7 +1435,7 @@ class _WindowSourceCard extends StatelessWidget {
           const SizedBox(height: 10),
           Text(
             captureMetrics?.generationPreviewRunning == true
-                ? 'Prueba experimental: estima movimiento por bloques y presenta un intermedio en una ventana D3D11 separada. Puede generar artefactos. FPS de salida cuenta llamadas Present exitosas; no confirma refrescos únicos mostrados.'
+                ? 'Prueba experimental: estima movimiento por bloques y presenta un intermedio en una ventana D3D11 separada. Puede generar artefactos. Las llamadas Present por segundo no confirman refrescos únicos mostrados.'
                 : 'Los datos del monitor corresponden al momento de selección. Los fotogramas capturados se mantienen en GPU; la generación experimental aún no se ha iniciado.',
             style: TextStyle(color: _mutedText, fontSize: 10, height: 1.4),
           ),
@@ -1480,9 +1480,9 @@ class _MetricsRow extends StatelessWidget {
                   : '${_formatFrameRate(frameRate!)} FPS',
             ),
             _MetricCard(
-              label: 'FPS DE SALIDA',
+              label: 'LLAMADAS PRESENT / S',
               value: captureMetrics?.generationPreviewRunning == true
-                  ? '${_formatFrameRate(captureMetrics!.generationFramesPerSecond)} FPS'
+                  ? '${_formatFrameRate(captureMetrics!.generationFramesPerSecond)} /s'
                   : '—',
             ),
             FpsTrendChart(points: captureTrendPoints),

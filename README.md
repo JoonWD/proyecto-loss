@@ -78,29 +78,33 @@ GPU de `CopyResource` y de los pases de diferencia y movimiento. Usa marcas de
 tiempo D3D11 sin espera activa ni lectura de píxeles a CPU; las consultas que
 aún no están listas se recogen en un fotograma posterior. Son tiempos de GPU
 del trabajo enviado por la captura, no el tiempo de CPU ni el coste de presentar
-una imagen. También se muestra el tiempo de CPU por callback de WGC; con la
-generación activa puede incluir la espera de las llamadas `Present(1, 0)`.
-Compáralos con el benchmark sintético con cautela y no los interpretes como
-latencia completa de extremo a extremo.
+una imagen. También se muestra el tiempo de CPU por callback de WGC. La
+presentación se ejecuta en un worker separado, fuera del callback de captura;
+el tiempo de CPU de preparación de salida mide el envío de comandos de dibujo,
+no la ejecución GPU ni la espera de `Present(1, 0)`. Compáralos con el benchmark
+sintético con cautela y no los interpretes como latencia completa de extremo a
+extremo.
 
 ## Generación experimental de fotogramas
 
 En Windows, inicia la captura de una ventana y selecciona **Probar generación**
-para abrir una ventana D3D11 independiente. Por cada frame capturado, el
-prototipo presenta el frame previo y un intermedio sintetizado usando el campo
-de movimiento SAD por bloques. En una prueba visual con un video de YouTube
-reproducido en Edge a 1366 × 768, se observó imagen en movimiento en la salida:
-29.79 FPS capturados y 61.88 llamadas de presentación exitosas por segundo.
-Las últimas muestras GPU fueron 0.03 ms (copia), 0.04 ms (diferencia) y
-1.10 ms (movimiento). Son mediciones de una sesión y no promedios ni garantía
-de rendimiento en otros equipos.
+para abrir una ventana D3D11 independiente. El callback de captura publica la
+versión del frame y un worker separado copia snapshots de GPU, dibuja el frame
+fuente y el intermedio sintetizado, y llama a `Present(1, 0)` fuera del mutex de
+captura. En una prueba visual con YouTube en Edge, a 1366 × 768 y con el monitor
+informado a 60 Hz, se observó imagen cambiante: 29.79 FPS capturados y 61.59
+llamadas `Present` exitosas por segundo. Las últimas muestras GPU fueron
+0.03 ms (copia), 0.04 ms (diferencia) y 1.11 ms (movimiento); la última muestra
+de CPU de preparación de salida fue 0.14 ms. Son lecturas de una sesión, no
+promedios ni garantía de rendimiento en otros equipos.
 
 La estimación SAD usa cuatro muestras por bloque de 16 × 16 y busca
 desplazamientos hasta ±8 píxeles. La salida puede contener artefactos, en
-especial con oclusiones, movimiento rápido o cambios de escena. **FPS de
-salida** cuenta llamadas `Present` exitosas; no mide refrescos únicos
-confirmados en el monitor ni demuestra por sí solo la calidad percibida. Este
-prototipo no integra FSR ni DLSS y todavía no es una solución de uso general.
+especial con oclusiones, movimiento rápido o cambios de escena. La métrica
+**Llamadas Present / s** cuenta llamadas `Present` exitosas; no mide refrescos
+únicos confirmados en el monitor ni demuestra por sí sola la calidad percibida.
+Este prototipo no integra FSR ni DLSS y todavía no es una solución de uso
+general.
 Al maximizar la ventana de salida aparece **Volver**; el botón cierra esa vista
 y retorna al panel de FPSvideo mientras la captura sigue activa.
 

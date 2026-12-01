@@ -55,6 +55,9 @@ class WindowCaptureSession {
  private:
   struct State;
 
+  void RunGenerationPreviewWorker();
+  void StopGenerationPreviewWorker();
+
   std::shared_ptr<State> state_;
   winrt::Windows::Graphics::Capture::GraphicsCaptureItem item_{nullptr};
   winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool frame_pool_{
