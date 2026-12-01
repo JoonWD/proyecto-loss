@@ -215,11 +215,34 @@ float4 PixelMain(VertexOutput input) : SV_TARGET {
   const uint2 pixel = min(uint2(uv * FrameSize), uint2(FrameSize) - 1);
   const float4 motion =
       MotionField.Load(int3(pixel / (uint)MotionBlockSize, 0));
+  uint motion_width;
+  uint motion_height;
+  MotionField.GetDimensions(motion_width, motion_height);
+  const int2 motion_cell = int2(pixel / (uint)MotionBlockSize);
+  const int2 motion_offsets[4] = {
+      int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1),
+  };
+  float coherent_neighbors = 0.0;
+  [unroll]
+  for (uint neighbor_index = 0; neighbor_index < 4; ++neighbor_index) {
+    const int2 neighbor_cell =
+        clamp(motion_cell + motion_offsets[neighbor_index], int2(0, 0),
+              int2(motion_width - 1, motion_height - 1));
+    const float2 neighbor_motion =
+        MotionField.Load(int3(neighbor_cell, 0)).xy;
+    coherent_neighbors +=
+        all(abs(neighbor_motion - motion.xy) <= 1.0) ? 1.0 : 0.0;
+  }
   const float2 displacement = motion.xy / FrameSize;
   const float4 previous = PreviousFrame.SampleLevel(
       LinearClamp, uv - Alpha * displacement, 0.0);
   const float4 current = CurrentFrame.SampleLevel(
       LinearClamp, uv + (1.0 - Alpha) * displacement, 0.0);
+  if ((motion.z < 0.25 && motion.w > 0.15) || coherent_neighbors < 2.0) {
+    return Alpha < 0.5
+               ? PreviousFrame.SampleLevel(LinearClamp, uv, 0.0)
+               : CurrentFrame.SampleLevel(LinearClamp, uv, 0.0);
+  }
   const float4 blended = lerp(
       PreviousFrame.SampleLevel(LinearClamp, uv, 0.0),
       CurrentFrame.SampleLevel(LinearClamp, uv, 0.0), Alpha);

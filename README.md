@@ -72,13 +72,17 @@ cmake --build build\native-motion-tests --config Release
 
 La prueba copia su campo de salida a CPU únicamente para verificar los
 resultados. `--quality` ejecuta también el shader de generación usado por la
-aplicación y compara el intermedio de una traslación conocida con su cuadro
-medio de referencia. Informa el error absoluto medio (MAE) a 720p y 1080p con
-ambos tamaños de bloque; excluye los bordes, donde la traslación descubre píxeles
-sin correspondencia. Es una prueba controlada, no una evaluación de oclusiones,
-cortes de escena ni video real. `--benchmark` mide por separado una copia D3D11 y
-ambos shaders sobre texturas sintéticas; no incluye la captura WGC ni el coste de
-presentar una salida. Añade el argumento deseado al ejecutar el programa.
+aplicación. Compara el intermedio de una traslación conocida con su cuadro medio
+de referencia a 720p y 1080p, y mide el error absoluto medio (MAE) de un objeto
+móvil con oclusión a 720p. También prueba cortes uniformes y texturizados,
+verificando que el resultado use la fuente más cercana en lugar de mezclar ambas.
+La salida informa el MAE y el coste GPU del shader de generación; en la RX 6800
+XT, el coste medido fue 0.10 ms a 720p y 0.20 ms a 1080p, sin ser garantía para
+otro hardware. Los umbrales de MAE son 1/255 en estas escenas sintéticas; excluye
+bordes sin correspondencia. Estas pruebas no sustituyen la evaluación con video
+real. `--benchmark` mide por separado una copia D3D11 y ambos shaders de cómputo;
+no incluye la captura WGC ni la presentación. Añade el argumento deseado al
+ejecutar el programa.
 
 Durante una captura real, la aplicación también muestra la última medición de
 GPU de `CopyResource` y de los pases de diferencia y movimiento. Usa marcas de

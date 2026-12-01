@@ -106,9 +106,10 @@ ComPtr<ID3D11ComputeShader> CompileShader(ID3D11Device* device,
 }
 
 std::vector<Pixel> MakePattern(unsigned int width, unsigned int height,
-                               bool flat = false) {
+                               bool flat = false,
+                               std::uint32_t seed = 1234567u) {
   std::vector<Pixel> pixels(static_cast<size_t>(width) * height);
-  std::mt19937 generator(1234567u);
+  std::mt19937 generator(seed);
   std::uniform_int_distribution<unsigned int> distribution(26, 230);
   for (unsigned int y = 0; y < height; ++y) {
     for (unsigned int x = 0; x < width; ++x) {
@@ -116,6 +117,22 @@ std::vector<Pixel> MakePattern(unsigned int width, unsigned int height,
           static_cast<std::uint8_t>(flat ? 128 : distribution(generator));
       pixels[static_cast<size_t>(y) * width + x] =
           {luminance, luminance, luminance, 255};
+    }
+  }
+  return pixels;
+}
+
+std::vector<Pixel> MakeOcclusionFrame(unsigned int width, unsigned int height,
+                                      int object_offset) {
+  auto pixels = MakePattern(width, height);
+  const int left = static_cast<int>(width / 3) + object_offset;
+  const int right = left + static_cast<int>(width / 4);
+  const unsigned int top = height / 3;
+  const unsigned int bottom = height * 2 / 3;
+  for (unsigned int y = top; y < bottom; ++y) {
+    for (int x = left; x < right; ++x) {
+      pixels[static_cast<size_t>(y) * width + static_cast<size_t>(x)] =
+          {240, 32, 32, 255};
     }
   }
   return pixels;
@@ -368,12 +385,16 @@ struct GenerationParameters {
   float motion_block_size;
 };
 
+double MeasureGpuWork(ID3D11Device* device, ID3D11DeviceContext* context,
+                      const std::function<void()>& work);
+
 std::vector<Pixel> RenderInterpolatedFrame(
     ID3D11Device* device, ID3D11DeviceContext* context,
     ID3D11VertexShader* vertex_shader, ID3D11PixelShader* pixel_shader,
     const std::vector<Pixel>& previous, const std::vector<Pixel>& current,
     const std::vector<MotionSample>& motion, unsigned int width,
-    unsigned int height, unsigned int block_size) {
+    unsigned int height, unsigned int block_size,
+    double* gpu_time_ms = nullptr) {
   const unsigned int field_width = (width + block_size - 1) / block_size;
   const unsigned int field_height = (height + block_size - 1) / block_size;
   const auto previous_texture =
@@ -477,7 +498,12 @@ std::vector<Pixel> RenderInterpolatedFrame(
   context->PSSetSamplers(0, 1, samplers);
   ID3D11RenderTargetView* output_views[] = {output_view.Get()};
   context->OMSetRenderTargets(1, output_views, nullptr);
-  context->Draw(3, 0);
+  if (gpu_time_ms != nullptr) {
+    *gpu_time_ms =
+        MeasureGpuWork(device, context, [&] { context->Draw(3, 0); });
+  } else {
+    context->Draw(3, 0);
+  }
 
   ID3D11RenderTargetView* null_output_views[] = {nullptr};
   context->OMSetRenderTargets(1, null_output_views, nullptr);
@@ -501,6 +527,59 @@ std::vector<Pixel> RenderInterpolatedFrame(
   return result;
 }
 
+double MeanAbsoluteError(const std::vector<Pixel>& actual,
+                         const std::vector<Pixel>& reference,
+                         unsigned int width, unsigned int height,
+                         unsigned int margin) {
+  double absolute_error = 0.0;
+  size_t compared_channels = 0;
+  for (unsigned int y = margin; y < height - margin; ++y) {
+    for (unsigned int x = margin; x < width - margin; ++x) {
+      const size_t index = static_cast<size_t>(y) * width + x;
+      absolute_error += std::abs(static_cast<int>(actual[index].r) -
+                                 static_cast<int>(reference[index].r));
+      absolute_error += std::abs(static_cast<int>(actual[index].g) -
+                                 static_cast<int>(reference[index].g));
+      absolute_error += std::abs(static_cast<int>(actual[index].b) -
+                                 static_cast<int>(reference[index].b));
+      compared_channels += 3;
+    }
+  }
+  return absolute_error / compared_channels;
+}
+
+double MeanNearestEndpointError(const std::vector<Pixel>& actual,
+                               const std::vector<Pixel>& previous,
+                               const std::vector<Pixel>& current,
+                               unsigned int width, unsigned int height,
+                               unsigned int margin) {
+  double absolute_error = 0.0;
+  size_t compared_channels = 0;
+  for (unsigned int y = margin; y < height - margin; ++y) {
+    for (unsigned int x = margin; x < width - margin; ++x) {
+      const size_t index = static_cast<size_t>(y) * width + x;
+      const int previous_error =
+          std::abs(static_cast<int>(actual[index].r) - previous[index].r) +
+          std::abs(static_cast<int>(actual[index].g) - previous[index].g) +
+          std::abs(static_cast<int>(actual[index].b) - previous[index].b);
+      const int current_error =
+          std::abs(static_cast<int>(actual[index].r) - current[index].r) +
+          std::abs(static_cast<int>(actual[index].g) - current[index].g) +
+          std::abs(static_cast<int>(actual[index].b) - current[index].b);
+      const Pixel& endpoint =
+          previous_error <= current_error ? previous[index] : current[index];
+      absolute_error +=
+          std::abs(static_cast<int>(actual[index].r) - endpoint.r);
+      absolute_error +=
+          std::abs(static_cast<int>(actual[index].g) - endpoint.g);
+      absolute_error +=
+          std::abs(static_cast<int>(actual[index].b) - endpoint.b);
+      compared_channels += 3;
+    }
+  }
+  return absolute_error / compared_channels;
+}
+
 void RunGenerationQualityCase(ID3D11Device* device,
                               ID3D11DeviceContext* context,
                               ID3D11ComputeShader* motion_shader,
@@ -516,33 +595,78 @@ void RunGenerationQualityCase(ID3D11Device* device,
       Translate(previous, width, height, source_displacement / 2, 0);
   const auto motion = RunEstimator(device, context, motion_shader, width,
                                    height, previous, current, block_size);
+  double generation_gpu_ms = 0.0;
   const auto generated = RenderInterpolatedFrame(
       device, context, vertex_shader, pixel_shader, previous, current, motion,
-      width, height, block_size);
+      width, height, block_size, &generation_gpu_ms);
 
   const unsigned int margin = block_size * 2;
-  double absolute_error = 0.0;
-  size_t compared_channels = 0;
-  for (unsigned int y = margin; y < height - margin; ++y) {
-    for (unsigned int x = margin; x < width - margin; ++x) {
-      const size_t index = static_cast<size_t>(y) * width + x;
-      absolute_error += std::abs(static_cast<int>(generated[index].r) -
-                                 static_cast<int>(reference[index].r));
-      absolute_error += std::abs(static_cast<int>(generated[index].g) -
-                                 static_cast<int>(reference[index].g));
-      absolute_error += std::abs(static_cast<int>(generated[index].b) -
-                                 static_cast<int>(reference[index].b));
-      compared_channels += 3;
-    }
-  }
-
-  const double mean_absolute_error = absolute_error / compared_channels;
+  const double mean_absolute_error =
+      MeanAbsoluteError(generated, reference, width, height, margin);
   std::cout << "Ground-truth translation " << width << "x" << height
             << " block " << block_size << "x" << block_size << ": MAE "
-            << mean_absolute_error << " / 255\n";
+            << mean_absolute_error << " / 255, shader GPU "
+            << generation_gpu_ms << " ms\n";
   if (!std::isfinite(mean_absolute_error) || mean_absolute_error > 1.0) {
     throw std::runtime_error(
         "Generated midpoint exceeds the translation ground-truth error limit.");
+  }
+}
+
+void RunOcclusionQualityCase(ID3D11Device* device,
+                             ID3D11DeviceContext* context,
+                             ID3D11ComputeShader* motion_shader,
+                             ID3D11VertexShader* vertex_shader,
+                             ID3D11PixelShader* pixel_shader,
+                             unsigned int width, unsigned int height,
+                             unsigned int block_size) {
+  const auto previous = MakeOcclusionFrame(width, height, 0);
+  const auto current = MakeOcclusionFrame(width, height, 2);
+  const auto reference = MakeOcclusionFrame(width, height, 1);
+  const auto motion = RunEstimator(device, context, motion_shader, width,
+                                   height, previous, current, block_size);
+  const auto generated = RenderInterpolatedFrame(
+      device, context, vertex_shader, pixel_shader, previous, current, motion,
+      width, height, block_size);
+  const double error = MeanAbsoluteError(
+      generated, reference, width, height, block_size * 2);
+  std::cout << "Ground-truth moving-object occlusion " << width << "x"
+            << height << " block " << block_size << "x" << block_size
+            << ": MAE " << error << " / 255\n";
+  if (!std::isfinite(error) || error > 1.0) {
+    throw std::runtime_error(
+        "Generated midpoint exceeds the occlusion ground-truth error limit.");
+  }
+}
+
+void RunSceneCutQualityCase(ID3D11Device* device,
+                            ID3D11DeviceContext* context,
+                            ID3D11ComputeShader* motion_shader,
+                            ID3D11VertexShader* vertex_shader,
+                            ID3D11PixelShader* pixel_shader,
+                            unsigned int width, unsigned int height,
+                            unsigned int block_size, bool textured) {
+  const size_t pixel_count = static_cast<size_t>(width) * height;
+  const std::vector<Pixel> previous =
+      textured ? MakePattern(width, height)
+               : std::vector<Pixel>(pixel_count, Pixel{32, 32, 32, 255});
+  const std::vector<Pixel> current =
+      textured ? MakePattern(width, height, false, 7654321u)
+               : std::vector<Pixel>(pixel_count, Pixel{224, 224, 224, 255});
+  const auto motion = RunEstimator(device, context, motion_shader, width,
+                                   height, previous, current, block_size);
+  const auto generated = RenderInterpolatedFrame(
+      device, context, vertex_shader, pixel_shader, previous, current, motion,
+      width, height, block_size);
+  const double endpoint_error = MeanNearestEndpointError(
+      generated, previous, current, width, height, block_size * 2);
+  std::cout << "Scene-cut "
+            << (textured ? "textured" : "uniform") << " distance to nearest "
+            << "source " << width << "x" << height << " block " << block_size
+            << "x" << block_size << ": MAE " << endpoint_error << " / 255\n";
+  if (!std::isfinite(endpoint_error) || endpoint_error > 1.0) {
+    throw std::runtime_error(
+        "Scene-cut output remains visibly blended between source frames.");
   }
 }
 
@@ -834,6 +958,24 @@ int main(int argc, char** argv) {
       RunGenerationQualityCase(device.Get(), context.Get(), motion_shader.Get(),
                                vertex_shader.Get(), pixel_shader.Get(), 1920,
                                1080, 8);
+      RunOcclusionQualityCase(device.Get(), context.Get(), motion_shader.Get(),
+                              vertex_shader.Get(), pixel_shader.Get(), 1280,
+                              720, 16);
+      RunOcclusionQualityCase(device.Get(), context.Get(), motion_shader.Get(),
+                              vertex_shader.Get(), pixel_shader.Get(), 1280,
+                              720, 8);
+      RunSceneCutQualityCase(device.Get(), context.Get(), motion_shader.Get(),
+                             vertex_shader.Get(), pixel_shader.Get(), 1280,
+                             720, 16, false);
+      RunSceneCutQualityCase(device.Get(), context.Get(), motion_shader.Get(),
+                             vertex_shader.Get(), pixel_shader.Get(), 1280,
+                             720, 8, false);
+      RunSceneCutQualityCase(device.Get(), context.Get(), motion_shader.Get(),
+                             vertex_shader.Get(), pixel_shader.Get(), 1280,
+                             720, 16, true);
+      RunSceneCutQualityCase(device.Get(), context.Get(), motion_shader.Get(),
+                             vertex_shader.Get(), pixel_shader.Get(), 1280,
+                             720, 8, true);
     }
     if (run_benchmark) {
       RunPipelineBenchmarkCase(device.Get(), context.Get(),
