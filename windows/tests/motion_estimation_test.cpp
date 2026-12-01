@@ -356,19 +356,53 @@ void RunCase(ID3D11Device* device, ID3D11DeviceContext* context,
              unsigned int block_size = 16) {
   const auto previous = MakePattern(width, height, flat);
   const auto current = Translate(previous, width, height, dx, dy);
-  if (BlockSad(previous, current, width, height, 2, 1, dx, dy, block_size) >
-      1.0e-5f) {
+  const unsigned int field_width = (width + block_size - 1) / block_size;
+  const unsigned int field_height = (height + block_size - 1) / block_size;
+  const int sample_near = static_cast<int>(block_size / 4);
+  const int sample_far = static_cast<int>(block_size * 3 / 4);
+  const auto find_safe_cell = [&](unsigned int extent, int displacement,
+                                  unsigned int field_extent) {
+    int best_cell = -1;
+    int best_distance = 1 << 30;
+    for (unsigned int cell = 0; cell < field_extent; ++cell) {
+      bool safe = true;
+      for (const int offset : {sample_near, sample_far}) {
+        const int coordinate = static_cast<int>(cell * block_size) + offset;
+        const int previous_coordinate = coordinate - displacement;
+        if (coordinate >= static_cast<int>(extent) || previous_coordinate < 0 ||
+            previous_coordinate >= static_cast<int>(extent)) {
+          safe = false;
+          break;
+        }
+      }
+      const int distance =
+          std::abs(static_cast<int>(cell) -
+                   static_cast<int>(field_extent / 2));
+      if (safe && distance < best_distance) {
+        best_cell = static_cast<int>(cell);
+        best_distance = distance;
+      }
+    }
+    if (best_cell < 0) {
+      throw std::runtime_error("No interior block is valid for this shift.");
+    }
+    return static_cast<unsigned int>(best_cell);
+  };
+  const unsigned int test_cell_x =
+      find_safe_cell(width, dx, field_width);
+  const unsigned int test_cell_y =
+      find_safe_cell(height, dy, field_height);
+  if (BlockSad(previous, current, width, height, test_cell_x, test_cell_y, dx,
+               dy, block_size) > 1.0e-5f) {
     throw std::runtime_error("Synthetic frames do not match the requested shift.");
   }
   const auto field = RunEstimator(device, context, shader, width, height,
                                   previous, current, block_size);
-  const unsigned int field_width = (width + block_size - 1) / block_size;
-  const unsigned int field_height = (height + block_size - 1) / block_size;
   if (field.size() != static_cast<size_t>(field_width) * field_height) {
     throw std::runtime_error("Motion field dimensions are incorrect.");
   }
   CheckFieldValues(field);
-  CheckMotion(field, field_width, 2, 1, dx, dy);
+  CheckMotion(field, field_width, test_cell_x, test_cell_y, dx, dy);
   if (flat) {
     const auto& sample = At(field, field_width, 2, 1);
     if (sample.confidence > 1.0e-5f) {
@@ -958,12 +992,21 @@ int main(int argc, char** argv) {
       RunGenerationQualityCase(device.Get(), context.Get(), motion_shader.Get(),
                                vertex_shader.Get(), pixel_shader.Get(), 1920,
                                1080, 8);
+      RunGenerationQualityCase(device.Get(), context.Get(), motion_shader.Get(),
+                               vertex_shader.Get(), pixel_shader.Get(), 1280,
+                               720, 4);
+      RunGenerationQualityCase(device.Get(), context.Get(), motion_shader.Get(),
+                               vertex_shader.Get(), pixel_shader.Get(), 1920,
+                               1080, 4);
       RunOcclusionQualityCase(device.Get(), context.Get(), motion_shader.Get(),
                               vertex_shader.Get(), pixel_shader.Get(), 1280,
                               720, 16);
       RunOcclusionQualityCase(device.Get(), context.Get(), motion_shader.Get(),
                               vertex_shader.Get(), pixel_shader.Get(), 1280,
                               720, 8);
+      RunOcclusionQualityCase(device.Get(), context.Get(), motion_shader.Get(),
+                              vertex_shader.Get(), pixel_shader.Get(), 1280,
+                              720, 4);
       RunSceneCutQualityCase(device.Get(), context.Get(), motion_shader.Get(),
                              vertex_shader.Get(), pixel_shader.Get(), 1280,
                              720, 16, false);
@@ -976,6 +1019,12 @@ int main(int argc, char** argv) {
       RunSceneCutQualityCase(device.Get(), context.Get(), motion_shader.Get(),
                              vertex_shader.Get(), pixel_shader.Get(), 1280,
                              720, 8, true);
+      RunSceneCutQualityCase(device.Get(), context.Get(), motion_shader.Get(),
+                             vertex_shader.Get(), pixel_shader.Get(), 1280,
+                             720, 4, false);
+      RunSceneCutQualityCase(device.Get(), context.Get(), motion_shader.Get(),
+                             vertex_shader.Get(), pixel_shader.Get(), 1280,
+                             720, 4, true);
     }
     if (run_benchmark) {
       RunPipelineBenchmarkCase(device.Get(), context.Get(),
@@ -986,10 +1035,16 @@ int main(int argc, char** argv) {
                                1280, 720, 8);
       RunPipelineBenchmarkCase(device.Get(), context.Get(),
                                difference_shader.Get(), motion_shader.Get(),
+                               1280, 720, 4);
+      RunPipelineBenchmarkCase(device.Get(), context.Get(),
+                               difference_shader.Get(), motion_shader.Get(),
                                1920, 1080, 16);
       RunPipelineBenchmarkCase(device.Get(), context.Get(),
                                difference_shader.Get(), motion_shader.Get(),
                                1920, 1080, 8);
+      RunPipelineBenchmarkCase(device.Get(), context.Get(),
+                               difference_shader.Get(), motion_shader.Get(),
+                               1920, 1080, 4);
       RunPipelineBenchmarkCase(device.Get(), context.Get(),
                                difference_shader.Get(), motion_shader.Get(),
                                3840, 2160, 16);

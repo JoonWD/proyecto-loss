@@ -16,14 +16,14 @@ resolución y una tendencia de los FPS capturados durante los últimos 30 segund
 La medición usa las marcas de tiempo del compositor de Windows; puede diferir
 del contador interno de FPS que muestra un juego. Los fotogramas permanecen en
 GPU mediante dos buffers D3D11 consecutivos, independientes de la vista previa
-de Flutter y sin lectura de píxeles a la CPU. los shaders de cómputo calculan
+de Flutter y sin lectura de píxeles a la CPU. Los shaders de cómputo calculan
 la diferencia por píxel y una estimación inicial de movimiento por bloques;
-ambos resultados permanecen en texturas GPU. La estimación compara bloques de
-16 × 16 o 8 × 8 píxeles con cuatro muestras de luminancia y búsqueda entera
-completa hasta ±8 píxeles. Una prueba nativa ejecuta el mismo shader en D3D11 y
-valida desplazamientos sintéticos y escenas estáticas; todavía falta validar
-imágenes reales y el campo no constituye por sí solo un método de interpolación
-robusto.
+ambos resultados permanecen en texturas GPU. Los perfiles estiman movimiento
+en bloques de 16 × 16, 8 × 8 y 4 × 4 píxeles, respectivamente, con cuatro
+muestras de luminancia y búsqueda entera hasta ±8 píxeles. Las pruebas nativas
+ejecutan los shaders D3D11 reales con movimientos sintéticos y escenas con
+oclusión o cortes; todavía falta validar imágenes reales y el campo no
+constituye por sí solo un método de interpolación robusto.
 En sistemas compatibles, el cursor del sistema se excluye; los cambios visuales
 de la aplicación provocados por el mouse (como controles o efectos al pasar por
 encima) sí cuentan como fotogramas. La generación de cuadros intermedios sigue
@@ -116,15 +116,20 @@ Elige uno de los perfiles antes de iniciar la generación:
 - **Equilibrado**: genera un intermedio (x2) y estima movimiento en bloques de
   8 × 8 píxeles.
 - **Ultra**: genera dos intermedios (x3) y estima movimiento en bloques de
-  8 × 8 píxeles.
+  4 × 4 píxeles.
 
-Todos usan cuatro muestras SAD por bloque y buscan desplazamientos hasta ±8
-píxeles. Los bloques menores pueden aumentar el coste de GPU; estos perfiles son
-experimentales y no garantizan una imagen de mayor calidad. Ultra intenta
-presentar tres cuadros por cada intervalo entre fuentes, sin limitar el
-multiplicador a la frecuencia informada del monitor. La salida puede contener
-artefactos, en especial con oclusiones, movimiento rápido o cambios de escena.
-La métrica
+Los tres perfiles usan cuatro muestras SAD por bloque y buscan desplazamientos
+enteros hasta ±8 píxeles. Los bloques más pequeños pueden describir movimiento
+local con más detalle, pero no garantizan mejor calidad. En la RX 6800 XT, las
+pruebas sintéticas a 720p dieron MAE 0.055/255 en oclusión y 0.163/255 en corte
+texturizado con bloques 4 × 4, frente a 0.057/255 y 0.193/255 con 8 × 8. Son
+referencias sintéticas, no garantías de calidad visual. El benchmark del shader
+de movimiento midió 13.22 ms a 1080p con bloques 4 × 4 (frente a 7.22 ms con
+8 × 8); excluye WGC, generación y presentación, así que el perfil puede reducir
+la cadencia real incluso en hardware potente. Ultra intenta presentar tres
+cuadros por cada intervalo entre fuentes, sin limitar el multiplicador a la
+frecuencia informada del monitor. La salida puede contener artefactos, en
+especial con oclusiones, movimiento rápido o cambios de escena. La métrica
 **Llamadas Present / s** cuenta llamadas `Present` exitosas; no mide refrescos
 únicos confirmados en el monitor ni demuestra por sí sola la calidad percibida.
 Este prototipo no integra FSR ni DLSS y todavía no es una solución de uso

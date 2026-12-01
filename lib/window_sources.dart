@@ -6,8 +6,11 @@ enum FrameGenerationPreset {
   ultra;
 
   int get outputMultiplier => this == ultra ? 3 : 2;
-  int get motionBlockSize => this == performance ? 16 : 8;
-
+  int get motionBlockSize => switch (this) {
+    performance => 16,
+    balanced => 8,
+    ultra => 4,
+  };
   String get label => switch (this) {
     performance => 'Rendimiento',
     balanced => 'Equilibrado',

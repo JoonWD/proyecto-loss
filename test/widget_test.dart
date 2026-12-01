@@ -361,7 +361,7 @@ void main() {
       find.byType(DropdownButtonFormField<FrameGenerationPreset>),
     );
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Ultra · x3 · 8×8').last);
+    await tester.tap(find.text('Ultra · x3 · 4×4').last);
     await tester.pumpAndSettle();
 
     await tester.ensureVisible(find.text('Probar generación'));

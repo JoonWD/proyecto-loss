@@ -97,6 +97,25 @@ float BlockSad(uint2 origin, int2 displacement, uint width, uint height,
   return sample_count == 0 ? 1.0 : sad / sample_count;
 }
 
+void UpdateBestCandidate(float cost, int2 displacement,
+                         inout float best_cost,
+                         inout float second_best_cost,
+                         inout int2 best_displacement) {
+  const int displacement_magnitude =
+      abs(displacement.x) + abs(displacement.y);
+  const int best_magnitude =
+      abs(best_displacement.x) + abs(best_displacement.y);
+  if (cost < best_cost - 1.0e-6 ||
+      (abs(cost - best_cost) <= 1.0e-6 &&
+       displacement_magnitude < best_magnitude)) {
+    second_best_cost = min(second_best_cost, best_cost);
+    best_cost = cost;
+    best_displacement = displacement;
+  } else if (cost < second_best_cost) {
+    second_best_cost = cost;
+  }
+}
+
 [numthreads(8, 8, 1)]
 void main(uint3 thread_id : SV_DispatchThreadID) {
   uint width;
@@ -156,18 +175,8 @@ void main(uint3 thread_id : SV_DispatchThreadID) {
       const float cost =
           BlockSad(block_origin, displacement, width, height,
                    current_luminance, valid_samples, sample_count);
-      const int displacement_magnitude = abs(x) + abs(y);
-      const int best_magnitude =
-          abs(best_displacement.x) + abs(best_displacement.y);
-      if (cost < best_cost - 1.0e-6 ||
-          (abs(cost - best_cost) <= 1.0e-6 &&
-           displacement_magnitude < best_magnitude)) {
-        second_best_cost = min(second_best_cost, best_cost);
-        best_cost = cost;
-        best_displacement = displacement;
-      } else if (cost < second_best_cost) {
-        second_best_cost = min(second_best_cost, cost);
-      }
+      UpdateBestCandidate(cost, displacement, best_cost, second_best_cost,
+                          best_displacement);
     }
   }
 
@@ -1905,7 +1914,9 @@ bool WindowCaptureSession::StartGenerationPreview(
   }
 
   const UINT requested_block_size =
-      preset == FrameGenerationPreset::kPerformance ? 16 : 8;
+      preset == FrameGenerationPreset::kPerformance
+          ? 16
+          : preset == FrameGenerationPreset::kUltra ? 4 : 8;
   if (state_->motion_block_size != requested_block_size) {
     const HRESULT result = CreateMotionFieldResources(
         state_->d3d_device.Get(),
