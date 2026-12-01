@@ -722,6 +722,7 @@ struct GenerationPreview {
   bool running = false;
   unsigned long long generated_frames = 0;
   unsigned long long presented_frames = 0;
+  unsigned long long dropped_snapshots = 0;
   double frames_per_second = 0;
   double cpu_ms = 0;
   std::deque<std::chrono::steady_clock::time_point> present_times;
@@ -873,6 +874,7 @@ bool CreateGenerationPreview(ID3D11Device* device, int frame_width,
   preview.error.clear();
   preview.generated_frames = 0;
   preview.presented_frames = 0;
+  preview.dropped_snapshots = 0;
   preview.frames_per_second = 0;
   preview.cpu_ms = 0;
   preview.motion_block_size = motion_block_size;
@@ -1904,6 +1906,7 @@ WindowCaptureSession::WindowCaptureSession(HWND window)
                     kGenerationSnapshotCount) {
                   snapshot_index = state->pending_generation_frames.front();
                   state->pending_generation_frames.pop_front();
+                  ++state->generation_preview.dropped_snapshots;
                 }
                 state->next_generation_snapshot =
                     (snapshot_index + 1) % kGenerationSnapshotCount;
@@ -2074,6 +2077,10 @@ void WindowCaptureSession::RunGenerationPreviewWorker() {
     const bool has_new_snapshot =
         !state->pending_generation_frames.empty();
     size_t snapshot_index = 0;
+    while (state->pending_generation_frames.size() > 1) {
+      state->pending_generation_frames.pop_front();
+      ++preview.dropped_snapshots;
+    }
     while (!state->pending_generation_frames.empty()) {
       snapshot_index = state->pending_generation_frames.front();
       state->pending_generation_frames.pop_front();
@@ -2435,6 +2442,8 @@ WindowCaptureMetrics WindowCaptureSession::GetMetrics() const {
       state_->generation_preview.running,
       state_->generation_preview.generated_frames,
       state_->generation_preview.presented_frames,
+      state_->generation_preview.dropped_snapshots,
+      state_->generation_preview.display_refresh_rate,
       state_->generation_preview.frames_per_second,
       state_->generation_preview.cpu_ms,
       state_->generation_preview.error,

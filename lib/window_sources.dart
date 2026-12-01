@@ -195,6 +195,8 @@ class WindowCaptureMetrics {
     this.generationPreviewRunning = false,
     this.generatedFrames = 0,
     this.presentedFrames = 0,
+    this.generationDroppedSnapshots = 0,
+    this.generationRefreshRateHz = 0,
     this.generationFramesPerSecond = 0,
     this.generationCpuMs = 0,
     this.generationError,
@@ -222,6 +224,8 @@ class WindowCaptureMetrics {
   final bool generationPreviewRunning;
   final int generatedFrames;
   final int presentedFrames;
+  final int generationDroppedSnapshots;
+  final int generationRefreshRateHz;
   final double generationFramesPerSecond;
   final double generationCpuMs;
   final String? generationError;
@@ -252,6 +256,8 @@ class WindowCaptureMetrics {
     final generationPreviewRunning = map['generationPreviewRunning'];
     final generatedFrames = map['generatedFrames'];
     final presentedFrames = map['presentedFrames'];
+    final generationDroppedSnapshots = map['generationDroppedSnapshots'];
+    final generationRefreshRateHz = map['generationRefreshRateHz'];
     final generationFramesPerSecond = map['generationFramesPerSecond'];
     final generationCpuMs = map['generationCpuMs'];
     final generationError = map['generationError'];
@@ -279,6 +285,10 @@ class WindowCaptureMetrics {
             generationPreviewRunning is! bool) ||
         (generatedFrames != null && generatedFrames is! int) ||
         (presentedFrames != null && presentedFrames is! int) ||
+        (generationDroppedSnapshots != null &&
+            generationDroppedSnapshots is! int) ||
+        (generationRefreshRateHz != null &&
+            generationRefreshRateHz is! int) ||
         (generationFramesPerSecond != null &&
             generationFramesPerSecond is! num) ||
         (generationCpuMs != null && generationCpuMs is! num) ||
@@ -321,6 +331,12 @@ class WindowCaptureMetrics {
           generationPreviewRunning is bool && generationPreviewRunning,
       generatedFrames: generatedFrames is int ? generatedFrames : 0,
       presentedFrames: presentedFrames is int ? presentedFrames : 0,
+      generationDroppedSnapshots: generationDroppedSnapshots is int
+          ? generationDroppedSnapshots
+          : 0,
+      generationRefreshRateHz: generationRefreshRateHz is int
+          ? generationRefreshRateHz
+          : 0,
       generationFramesPerSecond: generationFramesPerSecond is num
           ? generationFramesPerSecond.toDouble()
           : 0,

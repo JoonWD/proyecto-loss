@@ -1329,6 +1329,13 @@ class _WindowSourceCard extends StatelessWidget {
                 '${captureMetrics!.presentedFrames}',
                 style: const TextStyle(color: _mutedText, fontSize: 10),
               ),
+              const SizedBox(height: 4),
+              Text(
+                'Salida: ${captureMetrics!.generationRefreshRateHz} Hz · '
+                'pares descartados: '
+                '${captureMetrics!.generationDroppedSnapshots}',
+                style: const TextStyle(color: _mutedText, fontSize: 10),
+              ),
               const SizedBox(height: 6),
               Text(
                 'CPU de preparación de salida (última muestra): '

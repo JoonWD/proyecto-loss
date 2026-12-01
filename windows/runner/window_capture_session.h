@@ -33,6 +33,8 @@ struct WindowCaptureMetrics {
   bool generation_preview_running;
   unsigned long long generated_frames;
   unsigned long long presented_frames;
+  unsigned long long generation_dropped_snapshots;
+  unsigned int generation_refresh_rate;
   double generation_frames_per_second;
   double generation_cpu_ms;
   std::string generation_error;

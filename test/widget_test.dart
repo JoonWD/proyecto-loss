@@ -260,6 +260,8 @@ void main() {
               generationPreviewRunning: generationPreviewRunning,
               generatedFrames: generationPreviewRunning ? 36 : 0,
               presentedFrames: generationPreviewRunning ? 72 : 0,
+              generationDroppedSnapshots: generationPreviewRunning ? 3 : 0,
+              generationRefreshRateHz: generationPreviewRunning ? 200 : 0,
               generationFramesPerSecond: generationPreviewRunning ? 48 : 0,
               generationCpuMs: generationPreviewRunning ? 2.4 : 0,
             );
@@ -288,6 +290,8 @@ void main() {
               generationPreviewRunning: true,
               generatedFrames: 36,
               presentedFrames: 72,
+              generationDroppedSnapshots: 3,
+              generationRefreshRateHz: 200,
               generationFramesPerSecond: 48,
               generationCpuMs: 2.4,
             );
@@ -374,6 +378,7 @@ void main() {
       find.text('Intermedios generados: 36 · llamadas Present exitosas: 72'),
       findsOneWidget,
     );
+    expect(find.text('Salida: 200 Hz · pares descartados: 3'), findsOneWidget);
     expect(
       find.textContaining(
         'llamadas Present exitosas, no fotogramas únicos confirmados en pantalla',
@@ -419,6 +424,8 @@ void main() {
       'generationPreviewRunning': true,
       'generatedFrames': 12,
       'presentedFrames': 24,
+      'generationDroppedSnapshots': 5,
+      'generationRefreshRateHz': 200,
       'generationFramesPerSecond': 48,
       'generationCpuMs': 2.4,
       'generationError': null,
@@ -440,6 +447,8 @@ void main() {
     expect(metrics.generationPreviewRunning, isTrue);
     expect(metrics.generatedFrames, 12);
     expect(metrics.presentedFrames, 24);
+    expect(metrics.generationDroppedSnapshots, 5);
+    expect(metrics.generationRefreshRateHz, 200);
     expect(metrics.generationFramesPerSecond, 48);
     expect(metrics.generationCpuMs, 2.4);
     expect(metrics.generationError, isNull);

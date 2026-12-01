@@ -198,6 +198,12 @@ flutter::EncodableMap ToEncodableMap(const WindowCaptureMetrics& metrics) {
   result[flutter::EncodableValue("presentedFrames")] =
       flutter::EncodableValue(
           static_cast<int64_t>(metrics.presented_frames));
+  result[flutter::EncodableValue("generationDroppedSnapshots")] =
+      flutter::EncodableValue(
+          static_cast<int64_t>(metrics.generation_dropped_snapshots));
+  result[flutter::EncodableValue("generationRefreshRateHz")] =
+      flutter::EncodableValue(
+          static_cast<int64_t>(metrics.generation_refresh_rate));
   result[flutter::EncodableValue("generationFramesPerSecond")] =
       flutter::EncodableValue(metrics.generation_frames_per_second);
   result[flutter::EncodableValue("generationCpuMs")] =

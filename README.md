@@ -135,7 +135,9 @@ completen el pipeline a tiempo. La salida puede contener artefactos, en especial
 con oclusiones, movimiento rápido o cambios de escena.
 La tarjeta **FPS DE SALIDA** expresa llamadas `Present` exitosas por segundo;
 no confirma que sean fotogramas únicos mostrados en el monitor ni demuestra
-por sí sola la calidad percibida.
+por sí sola la calidad percibida. Durante la generación, la interfaz también
+muestra la frecuencia detectada del monitor de salida y cuántos pares de frames
+se descartaron para evitar acumular retraso.
 Este prototipo no integra FSR ni DLSS y todavía no es una solución de uso
 general.
 El visor conserva la relación de aspecto de la fuente al redimensionarlo o
