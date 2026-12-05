@@ -263,6 +263,14 @@ void main() {
               generationDroppedSnapshots: generationPreviewRunning ? 3 : 0,
               generationRefreshRateHz: generationPreviewRunning ? 200 : 0,
               generationFramesPerSecond: generationPreviewRunning ? 48 : 0,
+              generationPacingSamples: generationPreviewRunning ? 64 : 0,
+              generationPacingJitterMs: generationPreviewRunning ? 0.18 : 0,
+              generationPacingP50JitterMs: generationPreviewRunning ? 1.2 : 0,
+              generationPacingP95JitterMs: generationPreviewRunning ? 3.2 : 0,
+              generationPacingMaxJitterMs: generationPreviewRunning ? 4.1 : 0,
+              generationPacingMultiRefreshPercent: generationPreviewRunning
+                  ? 12.5
+                  : 0,
               generationCpuMs: generationPreviewRunning ? 2.4 : 0,
             );
           },
@@ -293,6 +301,12 @@ void main() {
               generationDroppedSnapshots: 3,
               generationRefreshRateHz: 200,
               generationFramesPerSecond: 48,
+              generationPacingSamples: 64,
+              generationPacingJitterMs: 0.18,
+              generationPacingP50JitterMs: 1.2,
+              generationPacingP95JitterMs: 3.2,
+              generationPacingMaxJitterMs: 4.1,
+              generationPacingMultiRefreshPercent: 12.5,
               generationCpuMs: 2.4,
             );
           },
@@ -380,6 +394,19 @@ void main() {
     );
     expect(find.text('Salida: 200 Hz · pares descartados: 3'), findsOneWidget);
     expect(
+      find.text(
+        'Cadencia DXGI (5 s): p50 1.20 ms · p95 3.20 ms · máx. 4.10 ms',
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.text(
+        'Desfase medio: 0.18 ms · intervalos >1 refresco: 12.5% '
+        '(64 muestras)',
+      ),
+      findsOneWidget,
+    );
+    expect(
       find.textContaining(
         'llamadas Present exitosas, no fotogramas únicos confirmados en pantalla',
       ),
@@ -427,6 +454,12 @@ void main() {
       'generationDroppedSnapshots': 5,
       'generationRefreshRateHz': 200,
       'generationFramesPerSecond': 48,
+      'generationPacingSamples': 64,
+      'generationPacingJitterMs': 0.18,
+      'generationPacingP50JitterMs': 1.2,
+      'generationPacingP95JitterMs': 3.2,
+      'generationPacingMaxJitterMs': 4.1,
+      'generationPacingMultiRefreshPercent': 12.5,
       'generationCpuMs': 2.4,
       'generationError': null,
       'gpuPipelineError': null,
@@ -450,6 +483,12 @@ void main() {
     expect(metrics.generationDroppedSnapshots, 5);
     expect(metrics.generationRefreshRateHz, 200);
     expect(metrics.generationFramesPerSecond, 48);
+    expect(metrics.generationPacingSamples, 64);
+    expect(metrics.generationPacingJitterMs, 0.18);
+    expect(metrics.generationPacingP50JitterMs, 1.2);
+    expect(metrics.generationPacingP95JitterMs, 3.2);
+    expect(metrics.generationPacingMaxJitterMs, 4.1);
+    expect(metrics.generationPacingMultiRefreshPercent, 12.5);
     expect(metrics.generationCpuMs, 2.4);
     expect(metrics.generationError, isNull);
     expect(metrics.gpuPipelineError, isNull);

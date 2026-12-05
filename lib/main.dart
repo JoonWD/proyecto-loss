@@ -1336,6 +1336,33 @@ class _WindowSourceCard extends StatelessWidget {
                 '${captureMetrics!.generationDroppedSnapshots}',
                 style: const TextStyle(color: _mutedText, fontSize: 10),
               ),
+              const SizedBox(height: 4),
+              if (captureMetrics!.generationPacingSamples > 0) ...[
+                Text(
+                  'Cadencia DXGI (5 s): p50 '
+                  '${captureMetrics!.generationPacingP50JitterMs.toStringAsFixed(2)} ms · '
+                  'p95 '
+                  '${captureMetrics!.generationPacingP95JitterMs.toStringAsFixed(2)} ms · '
+                  'máx. '
+                  '${captureMetrics!.generationPacingMaxJitterMs.toStringAsFixed(2)} ms',
+                  style: const TextStyle(color: _mutedText, fontSize: 10),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  'Desfase medio: '
+                  '${captureMetrics!.generationPacingJitterMs.toStringAsFixed(2)} ms · '
+                  'intervalos >1 refresco: '
+                  '${captureMetrics!.generationPacingMultiRefreshPercent.toStringAsFixed(1)}% '
+                  '(${captureMetrics!.generationPacingSamples} muestras)',
+                  style: const TextStyle(color: _mutedText, fontSize: 10),
+                ),
+              ] else
+                Text(
+                  captureMetrics!.presentedFrames >= 24
+                      ? 'DXGI no proporcionó muestras de cadencia.'
+                      : 'Midiendo la cadencia de presentación DXGI…',
+                  style: const TextStyle(color: _mutedText, fontSize: 10),
+                ),
               const SizedBox(height: 6),
               Text(
                 'CPU de preparación de salida (última muestra): '

@@ -24,8 +24,21 @@ tres pases jerárquicos: bloques de 16 × 16 con búsqueda ±8, refinamiento 8 �
 con búsqueda local ±4 y refinamiento final 4 × 4 con búsqueda local ±2. Cada
 bloque compara cuatro muestras de luminancia. Las pruebas nativas ejecutan los
 shaders D3D11 reales con movimientos sintéticos y escenas con oclusión o
-cortes; todavía falta validar imágenes reales y el campo no constituye por sí
-solo un método de interpolación robusto.
+cortes. También incluyen `--video` para comparar cuadros generados con cuadros
+intermedios reales de un video; la primera evaluación disponible no superó una
+mezcla lineal, así que el campo actual aún no demuestra interpolación robusta.
+La salida experimental registra además, en una ventana móvil de cinco
+segundos, la mediana (p50), el p95 y el máximo de la desviación temporal de
+`Present`, además del porcentaje de intervalos que abarcan más de un refresco.
+Usa `IDXGISwapChain::GetFrameStatistics`; estas métricas complementan, no
+reemplazan, el contador de llamadas `Present` por segundo, y no confirman por sí
+solas qué fotogramas llegaron físicamente al panel.
+En una prueba con Edge/YouTube (captura a 60 Hz, salida a 200 Hz), alinear el
+planificador con el siguiente refresco estimado por QPC no mejoró de forma
+consistente los resultados frente a la espera nominal: p95 4.85 frente a
+4.96 ms, máximo 9.01 frente a 8.68 ms y 57.6 % frente a 57.0 % de intervalos
+multirrefresco. Se retiró ese ajuste; hace falta instrumentar mejor la
+presentación física antes de volver a cambiar el planificador.
 En sistemas compatibles, el cursor del sistema se excluye; los cambios visuales
 de la aplicación provocados por el mouse (como controles o efectos al pasar por
 encima) sí cuentan como fotogramas. La generación de cuadros intermedios sigue
@@ -37,6 +50,20 @@ informar las decisiones futuras de salida. La captura elige el adaptador gráfic
 del monitor donde está la ventana al iniciar; la adaptación efectiva de la
 salida todavía está pendiente. Los datos del monitor se consultan al seleccionar
 la ventana; vuelve a seleccionarla si la mueves a otra pantalla.
+
+## Estado actual y pendientes de validación
+
+- FPSvideo sigue siendo un prototipo experimental de Windows; la generación no
+  está integrada con la reproducción de archivos locales y macOS/Android no
+  están implementados.
+- La evaluación del clip real disponible no demuestra una mejora visual: Ultra
+  obtuvo MAE 5.7596/255 frente a 4.1989/255 de una mezcla lineal simple.
+- Las métricas DXGI describen llamadas y cadencia reportada por la swap chain,
+  no confirman fotogramas únicos efectivamente mostrados. La prueba de
+  alineamiento QPC no mejoró consistentemente el pacing y se revirtió.
+- Falta verificar la presentación física con trazas apropiadas y comparar
+  calidad/cadencia en las mismas escenas reales, incluyendo movimiento rápido,
+  oclusiones y cambios de escena, antes de afirmar una mejora.
 
 ## Desarrollo en Windows
 
@@ -70,6 +97,7 @@ cmake -S windows\tests -B build\native-motion-tests -G "Visual Studio 17 2022" -
 cmake --build build\native-motion-tests --config Release
 .\build\native-motion-tests\Release\motion_estimation_test.exe windows\runner\window_capture_session.cpp
 .\build\native-motion-tests\Release\motion_estimation_test.exe windows\runner\window_capture_session.cpp --quality
+.\build\native-motion-tests\Release\motion_estimation_test.exe windows\runner\window_capture_session.cpp --video "C:\ruta\al\video-60fps.mp4"
 ```
 
 La prueba copia su campo de salida a CPU únicamente para verificar los
@@ -89,6 +117,10 @@ presentación. En la RX 6800 XT, el pase de movimiento Ultra midió 5.34 ms a
 sumó 12.13 ms a 1440p. Son pruebas sintéticas, no garantizan la cadencia real
 del pipeline ni el rendimiento en otro hardware. Añade el argumento deseado al
 ejecutar el programa.
+`--video` decodifica hasta 180 tripletas de una fuente de 50-240 FPS mediante
+Media Foundation. Compara el cuadro intermedio generado con el cuadro real
+omitido y con una mezcla lineal simple; el MAE cuantifica semejanza, no sustituye
+una prueba perceptual de reproducción ni valida la cadencia de presentación.
 
 Durante una captura real, la aplicación también muestra la última medición de
 GPU de `CopyResource` y de los pases de diferencia y movimiento. Usa marcas de

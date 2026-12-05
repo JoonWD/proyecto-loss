@@ -36,6 +36,12 @@ struct WindowCaptureMetrics {
   unsigned long long generation_dropped_snapshots;
   unsigned int generation_refresh_rate;
   double generation_frames_per_second;
+  unsigned long long generation_pacing_samples;
+  double generation_pacing_jitter_ms;
+  double generation_pacing_p50_jitter_ms;
+  double generation_pacing_p95_jitter_ms;
+  double generation_pacing_max_jitter_ms;
+  double generation_pacing_multi_refresh_percent;
   double generation_cpu_ms;
   std::string generation_error;
   std::string gpu_pipeline_error;

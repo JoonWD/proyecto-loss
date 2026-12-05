@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <deque>
 #include <functional>
@@ -27,6 +28,7 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <vector>
 
 namespace {
 
@@ -35,6 +37,7 @@ namespace directx = winrt::Windows::Graphics::DirectX;
 namespace direct3d = winrt::Windows::Graphics::DirectX::Direct3D11;
 
 constexpr auto kFrameRateWindow = std::chrono::milliseconds(500);
+constexpr auto kFramePacingWindow = std::chrono::seconds(5);
 
 constexpr char kTemporalDifferenceShader[] = R"(
 Texture2D<float4> PreviousFrame : register(t0);
@@ -730,9 +733,20 @@ struct GenerationPreview {
   unsigned long long generated_frames = 0;
   unsigned long long presented_frames = 0;
   unsigned long long dropped_snapshots = 0;
+  UINT previous_present_count = 0;
+  UINT previous_present_refresh_count = 0;
+  LONGLONG previous_present_qpc_time = 0;
+  LONGLONG qpc_frequency = 0;
+  bool pacing_baseline_valid = false;
   double frames_per_second = 0;
   double cpu_ms = 0;
+  struct PacingSample {
+    std::chrono::steady_clock::time_point sampled_at;
+    double absolute_jitter_ms;
+    UINT refresh_delta;
+  };
   std::deque<std::chrono::steady_clock::time_point> present_times;
+  std::deque<PacingSample> pacing_samples;
   std::string error;
 };
 
@@ -882,10 +896,23 @@ bool CreateGenerationPreview(ID3D11Device* device, int frame_width,
   preview.generated_frames = 0;
   preview.presented_frames = 0;
   preview.dropped_snapshots = 0;
+  preview.previous_present_count = 0;
+  preview.previous_present_refresh_count = 0;
+  preview.previous_present_qpc_time = 0;
+  preview.pacing_baseline_valid = false;
+  LARGE_INTEGER qpc_frequency{};
+  if (!QueryPerformanceFrequency(&qpc_frequency) ||
+      qpc_frequency.QuadPart <= 0) {
+    preview.error = "No se pudo consultar la frecuencia del reloj de Windows.";
+    *error = preview.error;
+    return false;
+  }
+  preview.qpc_frequency = qpc_frequency.QuadPart;
   preview.frames_per_second = 0;
   preview.cpu_ms = 0;
   preview.motion_block_size = motion_block_size;
   preview.present_times.clear();
+  preview.pacing_samples.clear();
 
   preview.window = std::make_unique<GenerationPreviewWindow>(
       std::move(on_back));
@@ -1198,13 +1225,19 @@ std::chrono::steady_clock::duration GetRefreshInterval(
       std::chrono::duration<double>(1.0 / refresh_rate));
 }
 
-void RecordPresentedFrame(GenerationPreview& preview) {
+void RecordPresentedFrame(GenerationPreview& preview,
+                          IDXGISwapChain* swap_chain) {
   ++preview.presented_frames;
   const auto presented_at = std::chrono::steady_clock::now();
   preview.present_times.push_back(presented_at);
   while (!preview.present_times.empty() &&
          presented_at - preview.present_times.front() > kFrameRateWindow) {
     preview.present_times.pop_front();
+  }
+  while (!preview.pacing_samples.empty() &&
+         presented_at - preview.pacing_samples.front().sampled_at >
+             kFramePacingWindow) {
+    preview.pacing_samples.pop_front();
   }
   if (preview.present_times.size() > 1) {
     const auto duration = std::chrono::duration<double>(
@@ -1215,6 +1248,60 @@ void RecordPresentedFrame(GenerationPreview& preview) {
                   duration.count()
             : 0;
   }
+
+  DXGI_FRAME_STATISTICS statistics{};
+  if (FAILED(swap_chain->GetFrameStatistics(&statistics))) {
+    preview.pacing_baseline_valid = false;
+    return;
+  }
+  if (statistics.PresentCount == 0) {
+    preview.pacing_baseline_valid = false;
+    return;
+  }
+  LARGE_INTEGER present_qpc_time{};
+  if (!QueryPerformanceCounter(&present_qpc_time)) {
+    preview.pacing_baseline_valid = false;
+    return;
+  }
+  if (!preview.pacing_baseline_valid) {
+    preview.previous_present_count = statistics.PresentCount;
+    preview.previous_present_refresh_count = statistics.PresentRefreshCount;
+    preview.previous_present_qpc_time = present_qpc_time.QuadPart;
+    preview.pacing_baseline_valid = true;
+    return;
+  }
+
+  if (statistics.PresentCount <= preview.previous_present_count) {
+    return;
+  }
+  if (present_qpc_time.QuadPart <= preview.previous_present_qpc_time ||
+      statistics.PresentRefreshCount <
+          preview.previous_present_refresh_count) {
+    preview.pacing_baseline_valid = false;
+    return;
+  }
+
+  const UINT refresh_delta =
+      statistics.PresentRefreshCount - preview.previous_present_refresh_count;
+  const double elapsed_ms =
+      static_cast<double>(present_qpc_time.QuadPart -
+                          preview.previous_present_qpc_time) *
+      1000.0 / static_cast<double>(preview.qpc_frequency);
+  const double refresh_rate =
+      std::max(static_cast<double>(preview.display_refresh_rate), 1.0);
+  const double max_plausible_refresh_delta =
+      std::ceil(elapsed_ms * refresh_rate / 1000.0) + 2.0;
+  if (refresh_delta > 0 &&
+      static_cast<double>(refresh_delta) <= max_plausible_refresh_delta) {
+    const double expected_ms =
+        static_cast<double>(refresh_delta) * 1000.0 / refresh_rate;
+    preview.pacing_samples.push_back(
+        {presented_at, std::abs(elapsed_ms - expected_ms), refresh_delta});
+  }
+  preview.previous_present_count = statistics.PresentCount;
+  preview.previous_present_refresh_count = statistics.PresentRefreshCount;
+  preview.previous_present_qpc_time = present_qpc_time.QuadPart;
+  preview.pacing_baseline_valid = true;
 }
 
 bool CreateGpuTimingQueries(ID3D11Device* device, GpuTimingQueries& queries) {
@@ -2029,8 +2116,13 @@ void WindowCaptureSession::RunGenerationPreviewWorker() {
     processed_window_size_version =
         preview.window_size_version;
     if (window_changed) {
-      preview.display_refresh_rate =
+      const UINT refresh_rate =
           GetMonitorRefreshRate(preview.window->GetHandle());
+      if (refresh_rate != preview.display_refresh_rate) {
+        preview.display_refresh_rate = refresh_rate;
+        preview.pacing_baseline_valid = false;
+        preview.pacing_samples.clear();
+      }
     }
     bool output_ready = false;
     const HRESULT resize_result =
@@ -2140,7 +2232,7 @@ void WindowCaptureSession::RunGenerationPreviewWorker() {
       break;
     }
 
-    RecordPresentedFrame(preview);
+    RecordPresentedFrame(preview, swap_chain.Get());
     if (alpha > last_alpha && alpha < 1.0f) {
       ++preview.generated_frames;
     }
@@ -2402,6 +2494,12 @@ WindowCaptureMetrics WindowCaptureSession::GetMetrics() const {
              kFrameRateWindow) {
     state_->generation_preview.present_times.pop_front();
   }
+  auto& preview = state_->generation_preview;
+  while (!preview.pacing_samples.empty() &&
+         now - preview.pacing_samples.front().sampled_at >
+             kFramePacingWindow) {
+    preview.pacing_samples.pop_front();
+  }
   if (state_->generation_preview.present_times.size() > 1) {
     const auto output_duration = std::chrono::duration<double>(
         state_->generation_preview.present_times.back() -
@@ -2427,6 +2525,36 @@ WindowCaptureMetrics WindowCaptureSession::GetMetrics() const {
           sample_duration.count();
     }
   }
+  std::vector<double> pacing_jitter_values;
+  pacing_jitter_values.reserve(preview.pacing_samples.size());
+  double pacing_jitter_sum = 0;
+  size_t multi_refresh_intervals = 0;
+  for (const auto& sample : preview.pacing_samples) {
+    pacing_jitter_values.push_back(sample.absolute_jitter_ms);
+    pacing_jitter_sum += sample.absolute_jitter_ms;
+    multi_refresh_intervals += sample.refresh_delta > 1 ? 1u : 0u;
+  }
+  std::sort(pacing_jitter_values.begin(), pacing_jitter_values.end());
+  const auto pacing_percentile = [&](double percentile) {
+    if (pacing_jitter_values.empty()) {
+      return 0.0;
+    }
+    const size_t rank = std::clamp(
+        static_cast<size_t>(
+            std::ceil(percentile * pacing_jitter_values.size())),
+        size_t{1}, pacing_jitter_values.size());
+    return pacing_jitter_values[rank - 1];
+  };
+  const size_t pacing_sample_count = pacing_jitter_values.size();
+  const double pacing_average_ms =
+      pacing_sample_count > 0
+          ? pacing_jitter_sum / static_cast<double>(pacing_sample_count)
+          : 0.0;
+  const double multi_refresh_percent =
+      pacing_sample_count > 0
+          ? static_cast<double>(multi_refresh_intervals) * 100.0 /
+                static_cast<double>(pacing_sample_count)
+          : 0.0;
   return {
       state_->running,
       state_->window_closed,
@@ -2452,7 +2580,13 @@ WindowCaptureMetrics WindowCaptureSession::GetMetrics() const {
       state_->generation_preview.dropped_snapshots,
       state_->generation_preview.display_refresh_rate,
       state_->generation_preview.frames_per_second,
-      state_->generation_preview.cpu_ms,
+      static_cast<unsigned long long>(pacing_sample_count),
+      pacing_average_ms,
+      pacing_percentile(0.50),
+      pacing_percentile(0.95),
+      pacing_percentile(1.0),
+      multi_refresh_percent,
+      preview.cpu_ms,
       state_->generation_preview.error,
       state_->gpu_pipeline_error,
   };

@@ -1,5 +1,9 @@
 #include <d3d11.h>
 #include <d3dcompiler.h>
+#include <mfapi.h>
+#include <mferror.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
 #include <windows.h>
 #include <wrl/client.h>
 
@@ -7,6 +11,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <fstream>
 #include <functional>
@@ -352,10 +357,11 @@ std::vector<MotionSample> RunEstimator(
 std::vector<MotionSample> RunUltraEstimator(
     ID3D11Device* device, ID3D11DeviceContext* context,
     ID3D11ComputeShader* shader, unsigned int width, unsigned int height,
-    const std::vector<Pixel>& previous, const std::vector<Pixel>& current) {
+    const std::vector<Pixel>& previous, const std::vector<Pixel>& current,
+    unsigned int coarse_search_radius = 8) {
   const auto coarse_field =
       RunEstimator(device, context, shader, width, height, previous, current,
-                   16);
+                   16, coarse_search_radius);
   const auto medium_field =
       RunEstimator(device, context, shader, width, height, previous, current, 8,
                    4, &coarse_field, 16);
@@ -367,12 +373,12 @@ std::vector<MotionSample> RunProfileEstimator(
     ID3D11Device* device, ID3D11DeviceContext* context,
     ID3D11ComputeShader* shader, unsigned int width, unsigned int height,
     const std::vector<Pixel>& previous, const std::vector<Pixel>& current,
-    unsigned int block_size) {
+    unsigned int block_size, unsigned int search_radius = 8) {
   return block_size == 4
              ? RunUltraEstimator(device, context, shader, width, height,
-                                 previous, current)
+                                 previous, current, search_radius)
              : RunEstimator(device, context, shader, width, height, previous,
-                            current, block_size);
+                            current, block_size, search_radius);
 }
 
 const MotionSample& At(const std::vector<MotionSample>& field,
@@ -671,6 +677,297 @@ double MeanNearestEndpointError(const std::vector<Pixel>& actual,
     }
   }
   return absolute_error / compared_channels;
+}
+
+std::vector<Pixel> BlendFrames(const std::vector<Pixel>& previous,
+                               const std::vector<Pixel>& current) {
+  std::vector<Pixel> blended(previous.size());
+  for (size_t index = 0; index < previous.size(); ++index) {
+    blended[index] = {
+        static_cast<std::uint8_t>(
+            (static_cast<unsigned int>(previous[index].r) + current[index].r +
+             1) /
+            2),
+        static_cast<std::uint8_t>(
+            (static_cast<unsigned int>(previous[index].g) + current[index].g +
+             1) /
+            2),
+        static_cast<std::uint8_t>(
+            (static_cast<unsigned int>(previous[index].b) + current[index].b +
+             1) /
+            2),
+        255};
+  }
+  return blended;
+}
+
+class VideoFrameReader {
+ public:
+  explicit VideoFrameReader(const std::wstring& path) {
+    const HRESULT com_result = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (SUCCEEDED(com_result)) {
+      com_initialized_ = true;
+    } else if (com_result != RPC_E_CHANGED_MODE) {
+      Check(com_result, "Initialize COM for video decoding");
+    }
+
+    Check(MFStartup(MF_VERSION, MFSTARTUP_FULL), "Start Media Foundation");
+    media_foundation_started_ = true;
+    ComPtr<IMFAttributes> reader_attributes;
+    Check(MFCreateAttributes(&reader_attributes, 1),
+          "Create video reader attributes");
+    Check(reader_attributes->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
+                                       TRUE),
+          "Enable video format conversion");
+    Check(MFCreateSourceReaderFromURL(path.c_str(), reader_attributes.Get(),
+                                      &reader_),
+          "Open test video");
+
+    ComPtr<IMFMediaType> output_type;
+    Check(MFCreateMediaType(&output_type), "Create video output type");
+    Check(output_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video),
+          "Set video output major type");
+    Check(output_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32),
+          "Set video output pixel format");
+    Check(reader_->SetCurrentMediaType(
+              static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), nullptr,
+              output_type.Get()),
+          "Configure video decoder");
+
+    ComPtr<IMFMediaType> current_type;
+    Check(reader_->GetCurrentMediaType(
+              static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM),
+              &current_type),
+          "Read decoded video format");
+    Check(MFGetAttributeSize(current_type.Get(), MF_MT_FRAME_SIZE, &width_,
+                             &height_),
+          "Read video dimensions");
+    UINT32 frame_rate_numerator = 0;
+    UINT32 frame_rate_denominator = 0;
+    if (SUCCEEDED(MFGetAttributeRatio(current_type.Get(), MF_MT_FRAME_RATE,
+                                      &frame_rate_numerator,
+                                      &frame_rate_denominator)) &&
+        frame_rate_denominator != 0) {
+      frame_rate_ = static_cast<double>(frame_rate_numerator) /
+                    frame_rate_denominator;
+    }
+    if (width_ == 0 || height_ == 0 || width_ > 8192 || height_ > 8192) {
+      throw std::runtime_error("Video dimensions are unsupported.");
+    }
+  }
+
+  VideoFrameReader(const VideoFrameReader&) = delete;
+  VideoFrameReader& operator=(const VideoFrameReader&) = delete;
+
+  ~VideoFrameReader() {
+    reader_.Reset();
+    if (media_foundation_started_) {
+      MFShutdown();
+    }
+    if (com_initialized_) {
+      CoUninitialize();
+    }
+  }
+
+  unsigned int width() const { return width_; }
+  unsigned int height() const { return height_; }
+  double frame_rate() const { return frame_rate_; }
+
+  bool ReadNext(std::vector<Pixel>& pixels, LONGLONG& timestamp) {
+    while (true) {
+      DWORD stream_index = 0;
+      DWORD flags = 0;
+      ComPtr<IMFSample> sample;
+      Check(reader_->ReadSample(
+                static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), 0,
+                &stream_index, &flags, &timestamp, &sample),
+            "Decode video frame");
+      if (!sample) {
+        if ((flags & MF_SOURCE_READERF_ENDOFSTREAM) != 0) {
+          return false;
+        }
+        continue;
+      }
+
+      ComPtr<IMFMediaBuffer> buffer;
+      Check(sample->ConvertToContiguousBuffer(&buffer),
+            "Get decoded video pixels");
+      pixels.resize(static_cast<size_t>(width_) * height_);
+
+      ComPtr<IMF2DBuffer> buffer_2d;
+      if (SUCCEEDED(buffer.As(&buffer_2d))) {
+        BYTE* first_row = nullptr;
+        LONG pitch = 0;
+        Check(buffer_2d->Lock2D(&first_row, &pitch),
+              "Lock decoded video pixels");
+        try {
+          CopyBgraRows(first_row, pitch, pixels);
+        } catch (...) {
+          buffer_2d->Unlock2D();
+          throw;
+        }
+        Check(buffer_2d->Unlock2D(), "Unlock decoded video pixels");
+      } else {
+        BYTE* data = nullptr;
+        DWORD maximum_length = 0;
+        DWORD current_length = 0;
+        Check(buffer->Lock(&data, &maximum_length, &current_length),
+              "Lock decoded video buffer");
+        const size_t required_length =
+            static_cast<size_t>(width_) * height_ * 4;
+        if (current_length < required_length) {
+          buffer->Unlock();
+          throw std::runtime_error("Decoded video frame is truncated.");
+        }
+        CopyBgraRows(data, static_cast<LONG>(width_ * 4), pixels);
+        Check(buffer->Unlock(), "Unlock decoded video buffer");
+      }
+      return true;
+    }
+  }
+
+ private:
+  void CopyBgraRows(const BYTE* first_row, LONG pitch,
+                    std::vector<Pixel>& pixels) const {
+    if (std::abs(static_cast<long long>(pitch)) <
+        static_cast<long long>(width_) * 4) {
+      throw std::runtime_error("Decoded video row stride is too small.");
+    }
+    for (unsigned int y = 0; y < height_; ++y) {
+      const BYTE* row =
+          first_row + static_cast<std::ptrdiff_t>(y) * pitch;
+      for (unsigned int x = 0; x < width_; ++x) {
+        const BYTE* bgra = row + static_cast<size_t>(x) * 4;
+        pixels[static_cast<size_t>(y) * width_ + x] =
+            {bgra[2], bgra[1], bgra[0], 255};
+      }
+    }
+  }
+
+  ComPtr<IMFSourceReader> reader_;
+  unsigned int width_ = 0;
+  unsigned int height_ = 0;
+  double frame_rate_ = 0;
+  bool com_initialized_ = false;
+  bool media_foundation_started_ = false;
+};
+
+std::wstring Utf8ToWide(const std::string& value) {
+  const int required_length =
+      MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.c_str(), -1,
+                          nullptr, 0);
+  if (required_length <= 0) {
+    throw std::runtime_error("Video path is not valid UTF-8.");
+  }
+  std::wstring result(static_cast<size_t>(required_length), L'\0');
+  if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.c_str(), -1,
+                          result.data(), required_length) == 0) {
+    throw std::runtime_error("Could not convert video path to UTF-16.");
+  }
+  result.resize(static_cast<size_t>(required_length - 1));
+  return result;
+}
+
+void RunVideoQualityBenchmark(ID3D11Device* device,
+                              ID3D11DeviceContext* context,
+                              ID3D11ComputeShader* motion_shader,
+                              ID3D11VertexShader* vertex_shader,
+                              ID3D11PixelShader* pixel_shader,
+                              const std::string& video_path) {
+  VideoFrameReader reader(Utf8ToWide(video_path));
+  if (reader.frame_rate() < 50.0 || reader.frame_rate() > 240.0) {
+    throw std::runtime_error(
+        "Real midpoint validation needs a 50-240 FPS source video.");
+  }
+
+  const unsigned int width = reader.width();
+  const unsigned int height = reader.height();
+  std::cout << "Video: " << width << "x" << height << " at "
+            << reader.frame_rate() << " FPS\n";
+
+  std::vector<Pixel> previous;
+  std::vector<Pixel> middle;
+  std::vector<Pixel> current;
+  LONGLONG previous_timestamp = 0;
+  LONGLONG middle_timestamp = 0;
+  LONGLONG current_timestamp = 0;
+  if (!reader.ReadNext(previous, previous_timestamp)) {
+    throw std::runtime_error("Test video contains no decodable frames.");
+  }
+
+  constexpr unsigned int kMaximumPairs = 180;
+  struct VideoMotionProfile {
+    unsigned int block_size;
+    unsigned int search_radius;
+  };
+  constexpr std::array<VideoMotionProfile, 6> kProfiles = {{
+      {4, 8}, {4, 16}, {8, 8}, {8, 16}, {16, 8}, {16, 16},
+  }};
+  constexpr unsigned int kMargin = 32;
+  unsigned int pair_count = 0;
+  std::array<unsigned int, kProfiles.size()> improved_pairs = {};
+  std::array<double, kProfiles.size()> generated_error_sums = {};
+  double blended_error_sum = 0;
+  while (pair_count < kMaximumPairs &&
+         reader.ReadNext(middle, middle_timestamp) &&
+         reader.ReadNext(current, current_timestamp)) {
+    const LONGLONG first_interval = middle_timestamp - previous_timestamp;
+    const LONGLONG second_interval = current_timestamp - middle_timestamp;
+    const LONGLONG longer_interval =
+        first_interval > second_interval ? first_interval : second_interval;
+    const LONGLONG interval_tolerance =
+        longer_interval > 200000 ? longer_interval / 20 : 10000;
+    if (first_interval > 0 && second_interval > 0 &&
+        std::abs(first_interval - second_interval) <= interval_tolerance) {
+      const auto blended = BlendFrames(previous, current);
+      const double blended_error =
+          MeanAbsoluteError(blended, middle, width, height, kMargin);
+      blended_error_sum += blended_error;
+      for (size_t profile_index = 0; profile_index < kProfiles.size();
+           ++profile_index) {
+        const auto& profile = kProfiles[profile_index];
+        const auto motion = RunProfileEstimator(
+            device, context, motion_shader, width, height, previous, current,
+            profile.block_size, profile.search_radius);
+        const auto generated = RenderInterpolatedFrame(
+            device, context, vertex_shader, pixel_shader, previous, current,
+            motion, width, height, profile.block_size);
+        const double generated_error = MeanAbsoluteError(
+            generated, middle, width, height, kMargin);
+        generated_error_sums[profile_index] += generated_error;
+        improved_pairs[profile_index] += generated_error < blended_error
+                                            ? 1u
+                                            : 0u;
+      }
+      ++pair_count;
+    }
+
+    previous = std::move(current);
+    previous_timestamp = current_timestamp;
+  }
+
+  if (pair_count == 0) {
+    throw std::runtime_error(
+        "No evenly timed frame triplets could be decoded from the video.");
+  }
+  const double blended_mae = blended_error_sum / pair_count;
+  std::cout << "Real-frame midpoint test (" << pair_count
+            << " triplets): linear blend MAE " << blended_mae << " / 255\n";
+  for (size_t profile_index = 0; profile_index < kProfiles.size();
+       ++profile_index) {
+    const double generated_mae =
+        generated_error_sums[profile_index] / pair_count;
+    const double improvement_percent =
+        blended_mae > 0
+            ? (blended_mae - generated_mae) * 100.0 / blended_mae
+            : 0.0;
+    const auto& profile = kProfiles[profile_index];
+    std::cout << "  " << profile.block_size << "x" << profile.block_size
+              << " motion, search radius " << profile.search_radius << ": MAE "
+              << generated_mae << " / 255, " << improvement_percent
+              << "% vs blend; wins " << improved_pairs[profile_index] << "/"
+              << pair_count << " triplets\n";
+  }
 }
 
 void RunGenerationQualityCase(ID3D11Device* device,
@@ -1014,9 +1311,14 @@ void RunPipelineBenchmarkCase(ID3D11Device* device,
 int main(int argc, char** argv) {
   const bool run_benchmark = argc == 3 && std::string(argv[2]) == "--benchmark";
   const bool run_quality = argc == 3 && std::string(argv[2]) == "--quality";
-  if (argc < 2 || argc > 3 || (argc == 3 && !run_benchmark && !run_quality)) {
+  const bool run_video =
+      argc == 4 && std::string(argv[2]) == "--video";
+  if (argc < 2 || argc > 4 ||
+      (argc == 3 && !run_benchmark && !run_quality) ||
+      (argc == 4 && !run_video)) {
     std::cerr << "Usage: motion_estimation_test "
-                 "<path-to-window_capture_session.cpp> [--benchmark|--quality]\n";
+                 "<path-to-window_capture_session.cpp> "
+                 "[--benchmark|--quality|--video <path-to-video>]\n";
     return 2;
   }
 
@@ -1026,8 +1328,9 @@ int main(int argc, char** argv) {
     const auto motion_source =
         ReadEmbeddedShader(argv[1], "kMotionEstimationShader");
     const auto generation_source =
-        run_quality ? ReadEmbeddedShader(argv[1], "kGenerationPreviewShader")
-                    : std::string();
+        run_quality || run_video
+            ? ReadEmbeddedShader(argv[1], "kGenerationPreviewShader")
+            : std::string();
 
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
@@ -1075,7 +1378,7 @@ int main(int argc, char** argv) {
             false, 4);
 
     std::cout << "Motion shader passed sixteen hardware-GPU cases.\n";
-    if (run_quality) {
+    if (run_quality || run_video) {
       const auto vertex_bytecode = CompileShaderBytecode(
           generation_source, "generation_preview.hlsl", "VertexMain",
           "vs_5_0");
@@ -1092,51 +1395,58 @@ int main(int argc, char** argv) {
                 pixel_bytecode->GetBufferPointer(),
                 pixel_bytecode->GetBufferSize(), nullptr, &pixel_shader),
             "Create generation pixel shader");
-      RunGenerationQualityCase(device.Get(), context.Get(), motion_shader.Get(),
+      if (run_quality) {
+        RunGenerationQualityCase(device.Get(), context.Get(),
+                                 motion_shader.Get(), vertex_shader.Get(),
+                                 pixel_shader.Get(), 1280, 720, 16);
+        RunGenerationQualityCase(device.Get(), context.Get(),
+                                 motion_shader.Get(), vertex_shader.Get(),
+                                 pixel_shader.Get(), 1280, 720, 8);
+        RunGenerationQualityCase(device.Get(), context.Get(),
+                                 motion_shader.Get(), vertex_shader.Get(),
+                                 pixel_shader.Get(), 1920, 1080, 16);
+        RunGenerationQualityCase(device.Get(), context.Get(),
+                                 motion_shader.Get(), vertex_shader.Get(),
+                                 pixel_shader.Get(), 1920, 1080, 8);
+        RunGenerationQualityCase(device.Get(), context.Get(),
+                                 motion_shader.Get(), vertex_shader.Get(),
+                                 pixel_shader.Get(), 1280, 720, 4);
+        RunGenerationQualityCase(device.Get(), context.Get(),
+                                 motion_shader.Get(), vertex_shader.Get(),
+                                 pixel_shader.Get(), 1920, 1080, 4);
+        RunOcclusionQualityCase(device.Get(), context.Get(), motion_shader.Get(),
+                                vertex_shader.Get(), pixel_shader.Get(), 1280,
+                                720, 16);
+        RunOcclusionQualityCase(device.Get(), context.Get(), motion_shader.Get(),
+                                vertex_shader.Get(), pixel_shader.Get(), 1280,
+                                720, 8);
+        RunOcclusionQualityCase(device.Get(), context.Get(), motion_shader.Get(),
+                                vertex_shader.Get(), pixel_shader.Get(), 1280,
+                                720, 4);
+        RunSceneCutQualityCase(device.Get(), context.Get(), motion_shader.Get(),
                                vertex_shader.Get(), pixel_shader.Get(), 1280,
-                               720, 16);
-      RunGenerationQualityCase(device.Get(), context.Get(), motion_shader.Get(),
+                               720, 16, false);
+        RunSceneCutQualityCase(device.Get(), context.Get(), motion_shader.Get(),
                                vertex_shader.Get(), pixel_shader.Get(), 1280,
-                               720, 8);
-      RunGenerationQualityCase(device.Get(), context.Get(), motion_shader.Get(),
-                               vertex_shader.Get(), pixel_shader.Get(), 1920,
-                               1080, 16);
-      RunGenerationQualityCase(device.Get(), context.Get(), motion_shader.Get(),
-                               vertex_shader.Get(), pixel_shader.Get(), 1920,
-                               1080, 8);
-      RunGenerationQualityCase(device.Get(), context.Get(), motion_shader.Get(),
+                               720, 8, false);
+        RunSceneCutQualityCase(device.Get(), context.Get(), motion_shader.Get(),
                                vertex_shader.Get(), pixel_shader.Get(), 1280,
-                               720, 4);
-      RunGenerationQualityCase(device.Get(), context.Get(), motion_shader.Get(),
-                               vertex_shader.Get(), pixel_shader.Get(), 1920,
-                               1080, 4);
-      RunOcclusionQualityCase(device.Get(), context.Get(), motion_shader.Get(),
-                              vertex_shader.Get(), pixel_shader.Get(), 1280,
-                              720, 16);
-      RunOcclusionQualityCase(device.Get(), context.Get(), motion_shader.Get(),
-                              vertex_shader.Get(), pixel_shader.Get(), 1280,
-                              720, 8);
-      RunOcclusionQualityCase(device.Get(), context.Get(), motion_shader.Get(),
-                              vertex_shader.Get(), pixel_shader.Get(), 1280,
-                              720, 4);
-      RunSceneCutQualityCase(device.Get(), context.Get(), motion_shader.Get(),
-                             vertex_shader.Get(), pixel_shader.Get(), 1280,
-                             720, 16, false);
-      RunSceneCutQualityCase(device.Get(), context.Get(), motion_shader.Get(),
-                             vertex_shader.Get(), pixel_shader.Get(), 1280,
-                             720, 8, false);
-      RunSceneCutQualityCase(device.Get(), context.Get(), motion_shader.Get(),
-                             vertex_shader.Get(), pixel_shader.Get(), 1280,
-                             720, 16, true);
-      RunSceneCutQualityCase(device.Get(), context.Get(), motion_shader.Get(),
-                             vertex_shader.Get(), pixel_shader.Get(), 1280,
-                             720, 8, true);
-      RunSceneCutQualityCase(device.Get(), context.Get(), motion_shader.Get(),
-                             vertex_shader.Get(), pixel_shader.Get(), 1280,
-                             720, 4, false);
-      RunSceneCutQualityCase(device.Get(), context.Get(), motion_shader.Get(),
-                             vertex_shader.Get(), pixel_shader.Get(), 1280,
-                             720, 4, true);
+                               720, 16, true);
+        RunSceneCutQualityCase(device.Get(), context.Get(), motion_shader.Get(),
+                               vertex_shader.Get(), pixel_shader.Get(), 1280,
+                               720, 8, true);
+        RunSceneCutQualityCase(device.Get(), context.Get(), motion_shader.Get(),
+                               vertex_shader.Get(), pixel_shader.Get(), 1280,
+                               720, 4, false);
+        RunSceneCutQualityCase(device.Get(), context.Get(), motion_shader.Get(),
+                               vertex_shader.Get(), pixel_shader.Get(), 1280,
+                               720, 4, true);
+      }
+      if (run_video) {
+        RunVideoQualityBenchmark(
+            device.Get(), context.Get(), motion_shader.Get(),
+            vertex_shader.Get(), pixel_shader.Get(), argv[3]);
+      }
     }
     if (run_benchmark) {
       RunPipelineBenchmarkCase(device.Get(), context.Get(),

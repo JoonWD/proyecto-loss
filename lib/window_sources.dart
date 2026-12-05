@@ -198,6 +198,12 @@ class WindowCaptureMetrics {
     this.generationDroppedSnapshots = 0,
     this.generationRefreshRateHz = 0,
     this.generationFramesPerSecond = 0,
+    this.generationPacingSamples = 0,
+    this.generationPacingJitterMs = 0,
+    this.generationPacingP50JitterMs = 0,
+    this.generationPacingP95JitterMs = 0,
+    this.generationPacingMaxJitterMs = 0,
+    this.generationPacingMultiRefreshPercent = 0,
     this.generationCpuMs = 0,
     this.generationError,
     this.gpuPipelineError,
@@ -227,6 +233,12 @@ class WindowCaptureMetrics {
   final int generationDroppedSnapshots;
   final int generationRefreshRateHz;
   final double generationFramesPerSecond;
+  final int generationPacingSamples;
+  final double generationPacingJitterMs;
+  final double generationPacingP50JitterMs;
+  final double generationPacingP95JitterMs;
+  final double generationPacingMaxJitterMs;
+  final double generationPacingMultiRefreshPercent;
   final double generationCpuMs;
   final String? generationError;
   final String? gpuPipelineError;
@@ -259,6 +271,13 @@ class WindowCaptureMetrics {
     final generationDroppedSnapshots = map['generationDroppedSnapshots'];
     final generationRefreshRateHz = map['generationRefreshRateHz'];
     final generationFramesPerSecond = map['generationFramesPerSecond'];
+    final generationPacingSamples = map['generationPacingSamples'];
+    final generationPacingJitterMs = map['generationPacingJitterMs'];
+    final generationPacingP50JitterMs = map['generationPacingP50JitterMs'];
+    final generationPacingP95JitterMs = map['generationPacingP95JitterMs'];
+    final generationPacingMaxJitterMs = map['generationPacingMaxJitterMs'];
+    final generationPacingMultiRefreshPercent =
+        map['generationPacingMultiRefreshPercent'];
     final generationCpuMs = map['generationCpuMs'];
     final generationError = map['generationError'];
     final gpuPipelineError = map['gpuPipelineError'];
@@ -291,6 +310,17 @@ class WindowCaptureMetrics {
             generationRefreshRateHz is! int) ||
         (generationFramesPerSecond != null &&
             generationFramesPerSecond is! num) ||
+        (generationPacingSamples != null && generationPacingSamples is! int) ||
+        (generationPacingJitterMs != null &&
+            generationPacingJitterMs is! num) ||
+        (generationPacingP50JitterMs != null &&
+            generationPacingP50JitterMs is! num) ||
+        (generationPacingP95JitterMs != null &&
+            generationPacingP95JitterMs is! num) ||
+        (generationPacingMaxJitterMs != null &&
+            generationPacingMaxJitterMs is! num) ||
+        (generationPacingMultiRefreshPercent != null &&
+            generationPacingMultiRefreshPercent is! num) ||
         (generationCpuMs != null && generationCpuMs is! num) ||
         (generationError != null && generationError is! String) ||
         (gpuPipelineError != null && gpuPipelineError is! String)) {
@@ -339,6 +369,25 @@ class WindowCaptureMetrics {
           : 0,
       generationFramesPerSecond: generationFramesPerSecond is num
           ? generationFramesPerSecond.toDouble()
+          : 0,
+      generationPacingSamples: generationPacingSamples is int
+          ? generationPacingSamples
+          : 0,
+      generationPacingJitterMs: generationPacingJitterMs is num
+          ? generationPacingJitterMs.toDouble()
+          : 0,
+      generationPacingP50JitterMs: generationPacingP50JitterMs is num
+          ? generationPacingP50JitterMs.toDouble()
+          : 0,
+      generationPacingP95JitterMs: generationPacingP95JitterMs is num
+          ? generationPacingP95JitterMs.toDouble()
+          : 0,
+      generationPacingMaxJitterMs: generationPacingMaxJitterMs is num
+          ? generationPacingMaxJitterMs.toDouble()
+          : 0,
+      generationPacingMultiRefreshPercent:
+          generationPacingMultiRefreshPercent is num
+          ? generationPacingMultiRefreshPercent.toDouble()
           : 0,
       generationCpuMs: generationCpuMs is num ? generationCpuMs.toDouble() : 0,
       generationError: parsedGenerationError,

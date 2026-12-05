@@ -206,6 +206,20 @@ flutter::EncodableMap ToEncodableMap(const WindowCaptureMetrics& metrics) {
           static_cast<int64_t>(metrics.generation_refresh_rate));
   result[flutter::EncodableValue("generationFramesPerSecond")] =
       flutter::EncodableValue(metrics.generation_frames_per_second);
+  result[flutter::EncodableValue("generationPacingSamples")] =
+      flutter::EncodableValue(
+          static_cast<int64_t>(metrics.generation_pacing_samples));
+  result[flutter::EncodableValue("generationPacingJitterMs")] =
+      flutter::EncodableValue(metrics.generation_pacing_jitter_ms);
+  result[flutter::EncodableValue("generationPacingP50JitterMs")] =
+      flutter::EncodableValue(metrics.generation_pacing_p50_jitter_ms);
+  result[flutter::EncodableValue("generationPacingP95JitterMs")] =
+      flutter::EncodableValue(metrics.generation_pacing_p95_jitter_ms);
+  result[flutter::EncodableValue("generationPacingMaxJitterMs")] =
+      flutter::EncodableValue(metrics.generation_pacing_max_jitter_ms);
+  result[flutter::EncodableValue("generationPacingMultiRefreshPercent")] =
+      flutter::EncodableValue(
+          metrics.generation_pacing_multi_refresh_percent);
   result[flutter::EncodableValue("generationCpuMs")] =
       flutter::EncodableValue(metrics.generation_cpu_ms);
   result[flutter::EncodableValue("generationError")] =
